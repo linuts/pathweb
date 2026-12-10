@@ -35,11 +35,23 @@ The database is `pathweb-demo.db` in the current directory. Run `pathweb demo --
 
 You should see one web, not three separate trees: google.com, yahoo.com, and cloudflare.com share the home gateway and the ISP, then split. A grey diamond is a hop that never answers. After the seeded history, Google's old peer is still in the window but drawn faded, because probes stopped using it.
 
-![Demo graph: shared upstream, then a split toward three targets](docs/images/dashboard.png)
+![Force layout: shared upstream, unknown-hop diamonds, and a faded old peer](docs/screenshots/force-graph.png)
+
+The same web in hop columns. IPv4 is the upper path and IPv6 the lower one. Dashed grey edges are the Google peer that probes stopped using.
+
+![By hop: two address families, ECMP cores, and the stale peer](docs/screenshots/by-hop.png)
 
 Click a hop for its identity and the candlestick chart (min, average, p90, max).
 
-![google.com hop detail and six hours of round-trip candles](docs/images/hop-detail.png)
+![google.com hop detail and six hours of round-trip candles](docs/screenshots/hop-candles.png)
+
+An edge chart is the round trip to the hop it lands on. This one is the retired peer: the candles stop when the route moved.
+
+![Stale edge into the old Google peer](docs/screenshots/edge-candles.png)
+
+The target menu, address family, and the add-host box filter and extend the same graph.
+
+![Filtered to google.com over IPv4, with a host ready to add](docs/screenshots/filters.png)
 
 ## Watch real paths
 

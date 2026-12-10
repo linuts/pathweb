@@ -97,7 +97,24 @@ function windowParams() {
   return { q, since, until };
 }
 
+function families(graph) {
+  const fam = new Map();
+  for (const n of graph.nodes) {
+    if (n.kind === "local") fam.set(n.id, "local");
+    else if (n.ip_version === 4 || n.ip_version === 6) fam.set(n.id, String(n.ip_version));
+  }
+  for (const e of graph.edges) {
+    const vers = e.ip_versions || [];
+    if (vers.length !== 1) continue;
+    const v = String(vers[0]);
+    if (!fam.has(e.source)) fam.set(e.source, v);
+    if (!fam.has(e.target)) fam.set(e.target, v);
+  }
+  return fam;
+}
+
 function toElements(graph) {
+  const fam = families(graph);
   const nodes = graph.nodes.map((n) => ({
     group: "nodes",
     data: {
@@ -109,6 +126,7 @@ function toElements(graph) {
       stale: !!n.stale,
       is_target: !!n.is_target,
       min_ttl: n.min_ttl,
+      family: fam.get(n.id) || "shared",
     },
   }));
   const edges = graph.edges.map((e) => ({
@@ -136,11 +154,16 @@ function style() {
         "font-size": 10,
         "text-outline-width": 2,
         "text-outline-color": "#10151c",
+        "text-background-color": "#10151c",
+        "text-background-opacity": 0.82,
+        "text-background-padding": "2px",
+        "text-background-shape": "roundrectangle",
         "text-valign": "bottom",
-        "text-margin-y": 5,
-        "text-max-width": 72,
-        width: 16,
-        height: 16,
+        "text-margin-y": 6,
+        "text-max-width": 108,
+        "text-wrap": "ellipsis",
+        width: 18,
+        height: 18,
         "border-width": 0,
       },
     },
@@ -148,12 +171,12 @@ function style() {
       selector: 'node[kind = "placeholder"]',
       style: {
         shape: "diamond",
-        width: 16,
-        height: 16,
+        width: 22,
+        height: 22,
         "background-color": UNKNOWN,
         "border-width": 2,
         "border-style": "dashed",
-        "border-color": "#d5dbe6",
+        "border-color": "#e6ebf2",
       },
     },
     {
@@ -194,10 +217,17 @@ function style() {
     {
       selector: "edge[?stale]",
       style: {
-        opacity: 0.28,
+        opacity: 0.8,
         "line-style": "dashed",
-        width: 1.5,
+        "line-dash-pattern": [7, 5],
+        width: 2,
+        "line-color": "#b7c0ce",
+        "target-arrow-color": "#b7c0ce",
       },
+    },
+    {
+      selector: "edge:selected",
+      style: { width: 4, opacity: 1, "line-color": "#f4f7fb", "target-arrow-color": "#f4f7fb" },
     },
     {
       selector: ":selected",
@@ -207,18 +237,28 @@ function style() {
 }
 
 function layeredPositions(elements) {
-  const cols = new Map();
+  // IPv4 sits above the local host and IPv6 below it, so the two fabrics
+  // do not stack on the same dots. Within a TTL column, nodes are sorted
+  // by label so the picture does not jump between reloads.
+  const groups = new Map();
   for (const el of elements) {
     if (el.group !== "nodes") continue;
-    const ttl = el.data.min_ttl || 0;
-    if (!cols.has(ttl)) cols.set(ttl, []);
-    cols.get(ttl).push(el);
+    const key = `${el.data.min_ttl || 0}|${el.data.family || "shared"}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(el);
   }
+  const band = { 4: -230, 6: 230, local: 0, shared: 0 };
   const pos = {};
-  for (const [ttl, list] of cols) {
+  for (const [key, list] of groups) {
+    const [ttlRaw, family] = key.split("|");
+    const ttl = Number(ttlRaw);
     list.sort((a, b) => String(a.data.label).localeCompare(String(b.data.label)));
+    const base = Object.prototype.hasOwnProperty.call(band, family) ? band[family] : 0;
     list.forEach((el, i) => {
-      pos[el.data.id] = { x: ttl * 150, y: (i - (list.length - 1) / 2) * 72 };
+      pos[el.data.id] = {
+        x: ttl * 172,
+        y: base + (i - (list.length - 1) / 2) * 84,
+      };
     });
   }
   return pos;
@@ -239,21 +279,25 @@ function runLayout(elements) {
     // blob, then let the force layout relax overlaps and fan out branches.
     const pos = layeredPositions(elements);
     cy.nodes().positions((node) => pos[node.id()] || { x: 0, y: 0 });
+    // Low starting temperature: the force step fans branches apart without
+    // contracting a 30-hop-wide path into one knot. Columns stay readable.
     cy.layout({
       name: "cose",
       animate: false,
       randomize: false,
-      padding: 36,
-      nodeRepulsion: 12000,
-      nodeOverlap: 16,
-      idealEdgeLength: 70,
-      edgeElasticity: 0.45,
-      gravity: 0.02,
-      numIter: 350,
-      coolingFactor: 0.95,
+      padding: 48,
+      nodeRepulsion: () => 4500,
+      nodeOverlap: 20,
+      idealEdgeLength: () => 150,
+      edgeElasticity: () => 4,
+      gravity: 0.01,
+      numIter: 80,
+      initialTemp: 24,
+      coolingFactor: 0.75,
+      minTemp: 1,
     }).run();
   }
-  cy.fit(undefined, 36);
+  cy.fit(undefined, 44);
 }
 
 async function refresh() {
@@ -271,6 +315,8 @@ async function refresh() {
       wheelSensitivity: 0.25,
       minZoom: 0.2,
       maxZoom: 3,
+      // Fit and hit-testing include labels so "old-peer" is not clipped.
+      nodeDimensionsIncludeLabels: true,
     });
     // Local dashboard only. Lets the layout be inspected without a build tool.
     globalThis.cy = cy;
@@ -320,7 +366,16 @@ async function selectNode(id) {
 }
 
 async function selectEdge(edgeId, cyId) {
-  selection = { kind: "edge", id: String(edgeId), cyId: String(cyId) };
+  const ele = cy.getElementById(String(cyId));
+  const src = ele.source().data("label") || "?";
+  const dst = ele.target().data("label") || "?";
+  selection = {
+    kind: "edge",
+    id: String(edgeId),
+    cyId: String(cyId),
+    caption: `${src} → ${dst}`,
+    stale: !!ele.data("stale"),
+  };
   await loadSelection(true);
 }
 
@@ -371,8 +426,10 @@ function renderNode(n, report) {
 function renderEdge(report) {
   $("panel-empty").hidden = true;
   $("panel-body").hidden = false;
-  $("d-title").textContent = "Edge";
-  $("d-sub").textContent = "Round trip to the hop this edge lands on.";
+  $("d-title").textContent = (selection && selection.caption) || "Edge";
+  $("d-sub").textContent = selection && selection.stale
+    ? "Dashed: not seen recently. Round trip is to the hop this edge lands on."
+    : "Round trip to the hop this edge lands on.";
   $("d-facts").innerHTML = "";
   renderStats(report.summary);
   lastBuckets = report.buckets || [];
@@ -552,9 +609,16 @@ async function boot() {
   }, 5000);
 }
 
-$("f-target").addEventListener("change", () => { forceLayout = true; refresh().catch(showErr); });
-$("f-ip").addEventListener("change", () => { forceLayout = true; refresh().catch(showErr); });
-$("f-proto").addEventListener("change", () => { forceLayout = true; refresh().catch(showErr); });
+function clearSelection() {
+  selection = null;
+  if (cy) cy.elements().unselect();
+  $("panel-body").hidden = true;
+  $("panel-empty").hidden = false;
+}
+
+$("f-target").addEventListener("change", () => { clearSelection(); forceLayout = true; refresh().catch(showErr); });
+$("f-ip").addEventListener("change", () => { clearSelection(); forceLayout = true; refresh().catch(showErr); });
+$("f-proto").addEventListener("change", () => { clearSelection(); forceLayout = true; refresh().catch(showErr); });
 $("f-window").addEventListener("change", () => { forceLayout = true; refresh().then(() => loadSelection(true)).catch(showErr); });
 $("f-layout").addEventListener("change", () => {
   layoutName = $("f-layout").value;
