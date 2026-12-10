@@ -257,7 +257,11 @@ impl SqliteStore {
     /// Upsert the attachment and extend its open session, or open a new
     /// session when the key changed. The returned `changed` flag is how the
     /// scheduler decides to emit `OriginChanged`.
-    pub fn record_origin(&self, snap: &crate::origin::OriginSnapshot, now: i64) -> Result<OriginUpdate> {
+    pub fn record_origin(
+        &self,
+        snap: &crate::origin::OriginSnapshot,
+        now: i64,
+    ) -> Result<OriginUpdate> {
         let key = snap.key();
         let label = snap.label();
         let mut conn = self.lock();
@@ -369,7 +373,8 @@ impl SqliteStore {
                 false
             }
         };
-        let previous_label = previous.and_then(|(id, label)| if id == origin_id { None } else { Some(label) });
+        let previous_label =
+            previous.and_then(|(id, label)| if id == origin_id { None } else { Some(label) });
         tx.commit()?;
         Ok(OriginUpdate {
             id: origin_id,
@@ -876,11 +881,9 @@ fn domain_key(host: &str) -> String {
 fn ensure_domain(tx: &Transaction<'_>, host: &str, ts: i64) -> Result<(i64, bool)> {
     let key = domain_key(host);
     let existing: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM nodes WHERE domain_key = ?1",
-            [&key],
-            |r| r.get(0),
-        )
+        .query_row("SELECT id FROM nodes WHERE domain_key = ?1", [&key], |r| {
+            r.get(0)
+        })
         .optional()?;
     if let Some(id) = existing {
         tx.execute(
@@ -1844,17 +1847,18 @@ fn graph_query(conn: &Connection, q: &GraphQuery) -> Result<GraphDto> {
         let rows = stmt.query_map(
             params![q.since_ms, q.until_ms, host, ver, proto, q.origin_id],
             |r| {
-            let ver_i: i64 = r.get(5)?;
-            Ok(HopRef {
-                path_id: r.get(0)?,
-                pos: r.get(1)?,
-                ttl: r.get(2)?,
-                node_id: r.get(3)?,
-                host: r.get(4)?,
-                ip_version: ver_i as u8,
-                dst: r.get(6)?,
-            })
-        })?;
+                let ver_i: i64 = r.get(5)?;
+                Ok(HopRef {
+                    path_id: r.get(0)?,
+                    pos: r.get(1)?,
+                    ttl: r.get(2)?,
+                    node_id: r.get(3)?,
+                    host: r.get(4)?,
+                    ip_version: ver_i as u8,
+                    dst: r.get(6)?,
+                })
+            },
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
@@ -2047,7 +2051,10 @@ fn graph_query(conn: &Connection, q: &GraphQuery) -> Result<GraphDto> {
     })
 }
 
-fn attach_domains(conn: &Connection, nodes: &mut Vec<GraphNode>) -> Result<Vec<crate::model::DomainGroup>> {
+fn attach_domains(
+    conn: &Connection,
+    nodes: &mut Vec<GraphNode>,
+) -> Result<Vec<crate::model::DomainGroup>> {
     use crate::model::DomainGroup;
     if nodes.is_empty() {
         return Ok(Vec::new());
@@ -2980,7 +2987,9 @@ mod tests {
             .filter(|n| n.ip.as_deref().is_some_and(|ip| leaves.contains(&ip)))
             .collect();
         assert_eq!(leaf_nodes.len(), 3);
-        assert!(leaf_nodes.iter().all(|n| n.domains == vec!["cnn.com".to_string()]));
+        assert!(leaf_nodes
+            .iter()
+            .all(|n| n.domains == vec!["cnn.com".to_string()]));
         assert!(leaf_nodes.iter().all(|n| n.is_target));
         let detail = store.node(domains[0].id).unwrap().unwrap();
         assert_eq!(detail.members.len(), 3);
@@ -3032,11 +3041,7 @@ mod tests {
         store.ingest(&silent(3_000), &opts_for(&first)).unwrap();
         store.ingest(&silent(4_000), &opts_for(&second)).unwrap();
         let graph = store.graph(&window()).unwrap();
-        let roots: Vec<_> = graph
-            .nodes
-            .iter()
-            .filter(|n| n.kind == "origin")
-            .collect();
+        let roots: Vec<_> = graph.nodes.iter().filter(|n| n.kind == "origin").collect();
         assert_eq!(roots.len(), 2);
         let diamonds: Vec<_> = graph
             .nodes

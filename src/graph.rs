@@ -97,8 +97,7 @@ pub fn parse_placeholder_key(key: &str) -> Option<(String, String, u8)> {
     if parts.next().is_some() || target.is_empty() || offset == 0 {
         return None;
     }
-    let anchor_ok =
-        anchor == "local" || anchor.contains('~') || anchor.parse::<IpAddr>().is_ok();
+    let anchor_ok = anchor == "local" || anchor.contains('~') || anchor.parse::<IpAddr>().is_ok();
     if !anchor_ok {
         return None;
     }

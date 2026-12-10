@@ -88,7 +88,8 @@ fn decode_le_hex_ip(hex: &str) -> Option<Ipv4Addr> {
 /// empty; the caller fills those when a lookup succeeds.
 pub fn detect_local() -> OriginSnapshot {
     let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let (iface, gateway) = parse_ipv4_default_route(&route).unwrap_or_else(|| ("lo".into(), "link".into()));
+    let (iface, gateway) =
+        parse_ipv4_default_route(&route).unwrap_or_else(|| ("lo".into(), "link".into()));
     let source = addr_on_iface(&iface).unwrap_or_else(|| "127.0.0.1".into());
     OriginSnapshot {
         iface,
@@ -147,8 +148,12 @@ fn sockaddr_v4(ptr: *mut libc::sockaddr) -> Option<Ipv4Addr> {
 pub fn lookup_public_ip() -> Option<String> {
     let addr = "1.1.1.1:80".parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(700)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_millis(700))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_millis(700))).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(700)))
+        .ok()?;
     use std::io::{Read, Write};
     stream
         .write_all(b"GET /cdn-cgi/trace HTTP/1.0\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")

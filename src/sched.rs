@@ -126,7 +126,9 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let fresh = cached.as_ref().is_some_and(|(at, _)| now - at < 10 * 60 * 1000);
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(at, _)| now - at < 10 * 60 * 1000);
         if let Some((_, ip)) = cached.filter(|_| fresh) {
             snap.public_ip = ip;
         } else {
@@ -135,7 +137,11 @@ impl Scheduler {
             *self.public_ip.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, ip.clone()));
             snap.public_ip = ip;
         }
-        if let Some(ip) = snap.public_ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
+        if let Some(ip) = snap
+            .public_ip
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+        {
             let enricher = Arc::clone(&self.enricher);
             let looked = tokio::time::timeout(
                 Duration::from_millis(400),
