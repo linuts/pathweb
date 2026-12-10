@@ -45,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/api/health", get(health))
         .route("/api/live", get(live))
+        .route("/api/origins", get(list_origins))
         .route("/api/targets", get(list_targets).post(add_target))
         .route(
             "/api/targets/:host",
@@ -129,6 +130,10 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "demo": st.demo,
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+async fn list_origins(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({ "origins": st.store.list_origins()? })))
 }
 
 async fn list_targets(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -326,6 +331,7 @@ struct GraphParams {
     protocol: Option<String>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    origin: Option<i64>,
 }
 
 async fn graph(
@@ -407,6 +413,7 @@ fn graph_query(st: &AppState, p: &GraphParams) -> GraphQuery {
         since_ms: p.since_ms.unwrap_or(now - 6 * 60 * 60 * 1000),
         until_ms: p.until_ms.unwrap_or(now),
         stale_after_ms: st.stale_after_ms,
+        origin_id: p.origin.filter(|id| *id > 0),
     }
 }
 

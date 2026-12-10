@@ -96,6 +96,7 @@ pub struct Scheduler {
     pub mode: Mode,
     pub enricher: Arc<dyn Enricher>,
     cache: Mutex<HashMap<IpAddr, HostInfo>>,
+    public_ip: Mutex<Option<(i64, Option<String>)>>,
 }
 
 impl Scheduler {
@@ -113,7 +114,54 @@ impl Scheduler {
             mode,
             enricher,
             cache: Mutex::new(HashMap::new()),
+            public_ip: Mutex::new(None),
         }
+    }
+
+    async fn note_origin(&self) -> Result<crate::store::OriginUpdate> {
+        let mut snap = crate::origin::detect_local();
+        let now = now_ms();
+        let cached = self
+            .public_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let fresh = cached.as_ref().is_some_and(|(at, _)| now - at < 10 * 60 * 1000);
+        if let Some((_, ip)) = cached.filter(|_| fresh) {
+            snap.public_ip = ip;
+        } else {
+            let looked = tokio::task::spawn_blocking(crate::origin::lookup_public_ip).await;
+            let ip = looked.unwrap_or(None);
+            *self.public_ip.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, ip.clone()));
+            snap.public_ip = ip;
+        }
+        if let Some(ip) = snap.public_ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
+            let enricher = Arc::clone(&self.enricher);
+            let looked = tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::task::spawn_blocking(move || enricher.enrich(ip)),
+            )
+            .await;
+            if let Ok(Ok(info)) = looked {
+                snap.asn = info.asn;
+                snap.network_name = info.as_name;
+            }
+        }
+        let update = self.store.record_origin(&snap, now)?;
+        if update.changed {
+            let from = update
+                .previous_label
+                .clone()
+                .unwrap_or_else(|| "previous network".into());
+            self.remember(&PathEvent::OriginChanged {
+                ts_ms: now,
+                from_label: from.clone(),
+                to_label: update.label.clone(),
+                to_key: update.key.clone(),
+                summary: format!("origin changed from {from} to {}", update.label),
+            })?;
+        }
+        Ok(update)
     }
 
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
@@ -178,6 +226,7 @@ impl Scheduler {
         target: &Target,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<usize> {
+        let origin = self.note_origin().await?;
         let plan = round_plan(target, &self.settings);
         self.remember(&PathEvent::ProbeStarted {
             ts_ms: now_ms(),
@@ -190,9 +239,9 @@ impl Scheduler {
                 .collect::<Vec<_>>()
                 .join(","),
             flows: plan.flows,
-            summary: round_line(target, &plan),
+            summary: format!("{} · {}", round_line(target, &plan), origin.label),
         })?;
-        let outcome = self.run_round(target, &plan, shutdown).await;
+        let outcome = self.run_round(target, &plan, shutdown, &origin).await;
         match outcome {
             Ok((n, note)) => {
                 self.store.end_probe(target.id, note.as_deref())?;
@@ -211,6 +260,7 @@ impl Scheduler {
         target: &Target,
         plan: &RoundPlan,
         shutdown: &watch::Receiver<bool>,
+        origin: &crate::store::OriginUpdate,
     ) -> Result<(usize, Option<String>)> {
         let opts = IngestOpts {
             record_events: true,
@@ -218,6 +268,10 @@ impl Scheduler {
             spike_factor: self.settings.spike_factor,
             spike_floor_us: self.settings.spike_floor_ms.saturating_mul(1000),
             phase: IngestPhase::Complete,
+            origin_key: origin.key.clone(),
+            origin_id: Some(origin.id),
+            origin_node_id: Some(origin.node_id),
+            origin_label: origin.label.clone(),
         };
         match &self.mode {
             Mode::Mock(prober) => {
@@ -421,7 +475,7 @@ fn ingest_phase(
                 tracing::debug!(%err, "could not publish ingest events");
             }
             if phase == IngestPhase::Growing {
-                if let Some(event) = hop_event(trace, &outcome) {
+                if let Some(event) = hop_event(trace, &outcome, &opts.origin_label) {
                     if let Err(err) = store.record_event(&event) {
                         tracing::debug!(%err, "could not store hop event");
                     } else if let Err(err) = hub.sync(store) {
@@ -436,7 +490,7 @@ fn ingest_phase(
     }
 }
 
-fn hop_event(trace: &RawTrace, outcome: &IngestOutcome) -> Option<PathEvent> {
+fn hop_event(trace: &RawTrace, outcome: &IngestOutcome, origin: &str) -> Option<PathEvent> {
     let hop = trace.hops.last()?;
     let name = match hop.addr {
         Some(ip) if hop.responded => ip.to_string(),
@@ -460,8 +514,15 @@ fn hop_event(trace: &RawTrace, outcome: &IngestOutcome) -> Option<PathEvent> {
         edge_id: outcome.focus_edge_id,
         fresh: true,
         summary: format!(
-            "{} {} ttl {} {name}{rtt}",
-            trace.target_host, trace.proto, hop.ttl
+            "{} {} ttl {} {name}{rtt}{}",
+            trace.target_host,
+            trace.proto,
+            hop.ttl,
+            if origin.is_empty() {
+                String::new()
+            } else {
+                format!(" · {origin}")
+            }
         ),
     })
 }

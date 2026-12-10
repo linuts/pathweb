@@ -85,6 +85,8 @@ The next migration is `sql/003_something.sql`, applied when `user_version < 3`. 
 
 Views are registered in `web/views.js` with `PathwebViews.register(name, { label, run(cy, ctx) })`. `run` returns a Cytoscape layout; `ctx.root` is the focus node for the ego view, `ctx.animate === false` skips the transition. Add the name to the view `<select>` in `index.html`. Do not special-case a new view inside `app.js` beyond the menu. Live hops must not call a full layout; `mergeGraph` only places the new node beside its parent. Filter changes fade elements. Path highlight uses the directed cone and ignores `possible` and `synthetic` edges.
 
+Origins are `SqliteStore::record_origin` and `list_origins`. The key is interface, source address, and gateway. Do not put the public IP in the key. A leading placeholder is anchored to that key (`Anchor::Origin`), not to a global `local` node. The graph query takes `origin_id`.
+
 Layered ranks are `layout::assign_ranks`. Do not rank the layered view by `min_ttl`. Every non-feedback edge must satisfy `rank(dst) > rank(src)`. A test covers a 2-hop path and a 9-hop path to the same target, and the demo fabric. Feedback edges are the lightest edge of a cycle and are drawn dashed.
 
 Color is data, not decoration. Keep the viridis stops and the separate grey treatment for unknown hops. Do not encode loss or staleness only as a color: diamonds, dashes, and the legend exist so the picture still works in greyscale.

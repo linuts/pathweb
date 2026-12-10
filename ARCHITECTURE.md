@@ -172,6 +172,14 @@ axum serves `/api/*` from the store and everything else from files embedded with
 
 The color scale is the viridis stops (yellow through purple). Unknown hops are not on that scale; they are grey diamonds. Stale edges keep their color but drop opacity and become dashed, so "old and slow" is not confused with "currently slow". An edge that many traces share is drawn thicker. The width is logarithmic in `seen_count`, so a trunk reads heavier than a one-off branch without a single popular edge swallowing the picture.
 
+## Origins
+
+A trace records the attachment it was sent from. The stable key is `iface~source~gateway`: the interface of the default route, the source address on that interface, and the gateway (`link` when the route is on-link). Public IP and ASN are attributes of an `origin_sessions` row when a lookup succeeds. They are not part of the key, because a CGNAT pool can rotate the public address without moving the first hops, and the lookup is allowed to fail.
+
+Coming back to the same attachment reuses the origin node and opens a new session. A change of key emits `OriginChanged`. Paths and observations store `origin_id`. The graph filter `origin` keeps only paths from that attachment; routers those paths share with others are still drawn. A silence before any reply is `ph|{target}|{origin key}|{offset}`, not a single global `local` node. Known addresses still merge across origins.
+
+The SQL for this lives in `sql/004_origins.sql` and is reached only through `SqliteStore::record_origin` and `list_origins`. A later store can implement those two methods without the rest of the program learning a new schema.
+
 ## Views
 
 The same elements can be drawn several ways. `web/views.js` is the registry. A view is a name plus `run(cy, ctx)` that returns a Cytoscape layout. The shell (`web/app.js`) decides when to run one: the view menu, Relayout, a filter change, or Focus. It does not know how positions are chosen. Add a view by calling `PathwebViews.register` and adding an option to the view menu.

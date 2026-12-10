@@ -120,6 +120,14 @@ pub enum PathEvent {
         purged: bool,
         summary: String,
     },
+    /// The machine moved to a different interface, source address, or gateway.
+    OriginChanged {
+        ts_ms: i64,
+        from_label: String,
+        to_label: String,
+        to_key: String,
+        summary: String,
+    },
 }
 
 impl PathEvent {
@@ -139,6 +147,7 @@ impl PathEvent {
             PathEvent::TargetResumed { .. } => "target_resumed",
             PathEvent::TargetUpdated { .. } => "target_updated",
             PathEvent::TargetRemoved { .. } => "target_removed",
+            PathEvent::OriginChanged { .. } => "origin_changed",
         }
     }
 
@@ -166,7 +175,8 @@ impl PathEvent {
             | PathEvent::TargetPaused { summary, .. }
             | PathEvent::TargetResumed { summary, .. }
             | PathEvent::TargetUpdated { summary, .. }
-            | PathEvent::TargetRemoved { summary, .. } => summary,
+            | PathEvent::TargetRemoved { summary, .. }
+            | PathEvent::OriginChanged { summary, .. } => summary,
         }
     }
 
@@ -185,7 +195,8 @@ impl PathEvent {
             | PathEvent::TargetPaused { ts_ms, .. }
             | PathEvent::TargetResumed { ts_ms, .. }
             | PathEvent::TargetUpdated { ts_ms, .. }
-            | PathEvent::TargetRemoved { ts_ms, .. } => *ts_ms,
+            | PathEvent::TargetRemoved { ts_ms, .. }
+            | PathEvent::OriginChanged { ts_ms, .. } => *ts_ms,
         }
     }
 }

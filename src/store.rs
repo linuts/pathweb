@@ -57,6 +57,12 @@ pub struct IngestOpts {
     pub spike_factor: f64,
     pub spike_floor_us: u64,
     pub phase: IngestPhase,
+    /// `local` keeps the single historical root. A real attachment key anchors
+    /// the trace, and the placeholders before the first reply, to that origin.
+    pub origin_key: String,
+    pub origin_id: Option<i64>,
+    pub origin_node_id: Option<i64>,
+    pub origin_label: String,
 }
 
 impl TargetUpdate {
@@ -112,6 +118,10 @@ impl Default for IngestOpts {
             spike_factor: 2.0,
             spike_floor_us: 20_000,
             phase: IngestPhase::Complete,
+            origin_key: "local".into(),
+            origin_id: None,
+            origin_node_id: None,
+            origin_label: String::new(),
         }
     }
 }
@@ -143,6 +153,32 @@ pub struct TargetUpdate {
     pub flows: Option<Option<i64>>,
     pub max_ttl: Option<Option<i64>>,
     pub timeout_ms: Option<Option<i64>>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OriginRecord {
+    pub id: i64,
+    pub key: String,
+    pub label: String,
+    pub iface: String,
+    pub source_addr: String,
+    pub gateway: String,
+    pub public_ip: Option<String>,
+    pub asn: Option<u32>,
+    pub network_name: Option<String>,
+    pub node_id: i64,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OriginUpdate {
+    pub id: i64,
+    pub node_id: i64,
+    pub key: String,
+    pub label: String,
+    pub changed: bool,
+    pub previous_label: Option<String>,
 }
 
 pub enum LatencySubject {
@@ -218,6 +254,160 @@ impl SqliteStore {
 
     /// A crash mid-round leaves `status = probing`, which would hide the
     /// target from the scheduler forever. Startup puts those rows back to idle.
+    /// Upsert the attachment and extend its open session, or open a new
+    /// session when the key changed. The returned `changed` flag is how the
+    /// scheduler decides to emit `OriginChanged`.
+    pub fn record_origin(&self, snap: &crate::origin::OriginSnapshot, now: i64) -> Result<OriginUpdate> {
+        let key = snap.key();
+        let label = snap.label();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT id, node_id FROM origins WHERE origin_key = ?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+            )
+            .optional()?;
+        let (origin_id, node_id) = if let Some((id, node_id)) = existing.filter(|(_, n)| *n != 0) {
+            tx.execute(
+                "UPDATE origins SET label = ?1, iface = ?2, source_addr = ?3, gateway = ?4,
+                    public_ip = ?5, asn = ?6, network_name = ?7, last_seen = ?8
+                 WHERE id = ?9",
+                params![
+                    label,
+                    snap.iface,
+                    snap.source,
+                    snap.gateway,
+                    snap.public_ip,
+                    snap.asn.map(|a| a as i64),
+                    snap.network_name,
+                    now,
+                    id
+                ],
+            )?;
+            tx.execute(
+                "UPDATE nodes SET label = ?1, ip = ?2, last_seen = MAX(last_seen, ?3) WHERE id = ?4",
+                params![label, snap.source, now, node_id],
+            )?;
+            (id, node_id)
+        } else {
+            tx.execute(
+                "INSERT INTO nodes (kind, placeholder_key, ip, label, first_seen, last_seen)
+                 VALUES ('origin', ?1, ?2, ?3, ?4, ?4)",
+                params![key, snap.source, label, now],
+            )?;
+            let node_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO origins
+                    (origin_key, label, iface, source_addr, gateway, public_ip, asn, network_name, node_id, first_seen, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                params![
+                    key,
+                    label,
+                    snap.iface,
+                    snap.source,
+                    snap.gateway,
+                    snap.public_ip,
+                    snap.asn.map(|a| a as i64),
+                    snap.network_name,
+                    node_id,
+                    now
+                ],
+            )?;
+            (tx.last_insert_rowid(), node_id)
+        };
+        let previous: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT s.origin_id, o.label
+                 FROM origin_sessions s JOIN origins o ON o.id = s.origin_id
+                 ORDER BY s.id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let changed = match previous {
+            Some((prev_id, _)) if prev_id == origin_id => {
+                tx.execute(
+                    "UPDATE origin_sessions SET last_seen = ?1, public_ip = ?2, asn = ?3, network_name = ?4
+                     WHERE id = (SELECT id FROM origin_sessions ORDER BY id DESC LIMIT 1)",
+                    params![
+                        now,
+                        snap.public_ip,
+                        snap.asn.map(|a| a as i64),
+                        snap.network_name
+                    ],
+                )?;
+                false
+            }
+            Some(_) => {
+                tx.execute(
+                    "INSERT INTO origin_sessions (origin_id, first_seen, last_seen, public_ip, asn, network_name)
+                     VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
+                    params![
+                        origin_id,
+                        now,
+                        snap.public_ip,
+                        snap.asn.map(|a| a as i64),
+                        snap.network_name
+                    ],
+                )?;
+                true
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO origin_sessions (origin_id, first_seen, last_seen, public_ip, asn, network_name)
+                     VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
+                    params![
+                        origin_id,
+                        now,
+                        snap.public_ip,
+                        snap.asn.map(|a| a as i64),
+                        snap.network_name
+                    ],
+                )?;
+                false
+            }
+        };
+        let previous_label = previous.and_then(|(id, label)| if id == origin_id { None } else { Some(label) });
+        tx.commit()?;
+        Ok(OriginUpdate {
+            id: origin_id,
+            node_id,
+            key,
+            label,
+            changed,
+            previous_label,
+        })
+    }
+
+    pub fn list_origins(&self) -> Result<Vec<OriginRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, origin_key, label, iface, source_addr, gateway, public_ip, asn, network_name,
+                    node_id, first_seen, last_seen
+             FROM origins ORDER BY last_seen DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let asn: Option<i64> = r.get(7)?;
+            Ok(OriginRecord {
+                id: r.get(0)?,
+                key: r.get(1)?,
+                label: r.get(2)?,
+                iface: r.get(3)?,
+                source_addr: r.get(4)?,
+                gateway: r.get(5)?,
+                public_ip: r.get(6)?,
+                asn: asn.map(|a| a as u32),
+                network_name: r.get(8)?,
+                node_id: r.get(9)?,
+                first_seen: r.get(10)?,
+                last_seen: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn recover_stuck_probes(&self) -> Result<()> {
         self.lock().execute(
             "UPDATE targets SET status = 'idle', updated_at = ?1 WHERE status = 'probing'",
@@ -444,6 +634,9 @@ impl SqliteStore {
              DELETE FROM path_hops;
              DELETE FROM paths;
              DELETE FROM edges;
+             DELETE FROM domain_members;
+             DELETE FROM origin_sessions;
+             DELETE FROM origins;
              DELETE FROM nodes;
              DELETE FROM target_addrs;
              DELETE FROM targets;
@@ -636,6 +829,83 @@ fn migrate(conn: &Connection) -> Result<()> {
         rewrite_placeholder_keys(conn)?;
         conn.execute_batch("PRAGMA user_version = 3;")?;
     }
+    if version < 4 {
+        conn.execute_batch(include_str!("../sql/004_origins.sql"))?;
+        conn.execute_batch("PRAGMA user_version = 4;")?;
+    }
+    if version < 5 {
+        conn.execute_batch(include_str!("../sql/005_domains.sql"))?;
+        backfill_domains(conn)?;
+        conn.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    Ok(())
+}
+
+/// Paths that already named a destination become members of that domain.
+/// New ingests do the same thing; this only covers databases created before
+/// the domain node existed.
+fn backfill_domains(conn: &Connection) -> Result<()> {
+    let rows: Vec<(String, i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.host, n.id, p.last_seen
+             FROM paths p
+             JOIN targets t ON t.id = p.target_id
+             JOIN nodes n ON n.ip = p.dst_addr
+             WHERE n.kind = 'ip'",
+        )?;
+        let out = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        out.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let tx = conn.unchecked_transaction()?;
+    for (host, leaf_id, ts) in rows {
+        let (domain_id, _) = ensure_domain(&tx, &host, ts)?;
+        link_domain(&tx, domain_id, leaf_id)?;
+        tx.execute(
+            "UPDATE nodes SET label = ip WHERE id = ?1 AND label = ?2",
+            params![leaf_id, host],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn domain_key(host: &str) -> String {
+    format!("dom|{host}")
+}
+
+fn ensure_domain(tx: &Transaction<'_>, host: &str, ts: i64) -> Result<(i64, bool)> {
+    let key = domain_key(host);
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM nodes WHERE domain_key = ?1",
+            [&key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        tx.execute(
+            "UPDATE nodes SET last_seen = MAX(last_seen, ?1), label = ?2 WHERE id = ?3",
+            params![ts, host, id],
+        )?;
+        return Ok((id, false));
+    }
+    tx.execute(
+        "INSERT INTO nodes (kind, domain_key, label, first_seen, last_seen)
+         VALUES ('domain', ?1, ?2, ?3, ?3)",
+        params![key, host, ts],
+    )?;
+    Ok((tx.last_insert_rowid(), true))
+}
+
+fn link_domain(tx: &Transaction<'_>, domain_id: i64, leaf_id: i64) -> Result<()> {
+    if domain_id == leaf_id {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO domain_members (domain_id, leaf_id) VALUES (?1, ?2)
+         ON CONFLICT (domain_id, leaf_id) DO NOTHING",
+        params![domain_id, leaf_id],
+    )?;
     Ok(())
 }
 
@@ -909,13 +1179,22 @@ fn ingest_tx(
 ) -> Result<IngestOutcome> {
     let ts = trace.probed_at_ms;
     let dst = canon(trace.dst);
-    let planned = if opts.phase == IngestPhase::Growing {
-        graph::plan_trace_partial(&trace.target_host, &trace.hops, dst)
+    let origin_key = if opts.origin_key.is_empty() {
+        "local"
     } else {
-        graph::plan_trace(&trace.target_host, &trace.hops, dst)
+        opts.origin_key.as_str()
+    };
+    let planned = if opts.phase == IngestPhase::Growing {
+        graph::plan_trace_partial_from(&trace.target_host, origin_key, &trace.hops, dst)
+    } else {
+        graph::plan_trace_from(&trace.target_host, origin_key, &trace.hops, dst, true)
     };
     let fp = graph::fingerprint(&planned);
-    let local_id = ensure_local(tx, local_label, ts)?;
+    let local_id = if let Some(id) = opts.origin_node_id {
+        id
+    } else {
+        ensure_local(tx, local_label, ts)?
+    };
 
     let mut resolved: Vec<(String, IpAddr)> = Vec::new();
     let mut hop_nodes: Vec<(i64, PlannedHop, bool)> = Vec::with_capacity(planned.hops.len());
@@ -923,12 +1202,19 @@ fn ingest_tx(
     for hop in &planned.hops {
         match &hop.id {
             HopId::Ip(ip) => {
-                let label = if *ip == dst {
-                    trace.target_host.clone()
-                } else {
-                    ip.to_string()
-                };
+                // The address keeps its own name. The domain it terminates is
+                // a separate node, so twelve answers for one name are twelve
+                // leaves under one label instead of twelve copies of the name.
+                let label = ip.to_string();
                 let (id, is_new) = upsert_ip(tx, *ip, &label, ts)?;
+                if *ip == dst {
+                    let (domain_id, _) = ensure_domain(tx, &trace.target_host, ts)?;
+                    link_domain(tx, domain_id, id)?;
+                    tx.execute(
+                        "UPDATE nodes SET label = ip WHERE id = ?1 AND label = ?2",
+                        params![id, trace.target_host],
+                    )?;
+                }
                 if let Some(key) = &hop.resolves {
                     // Remember that this offset has answered, but do not move
                     // other traces off the diamond. They may still be timing out.
@@ -979,7 +1265,16 @@ fn ingest_tx(
     // path that names the address.
     let fkey = flow_key(trace.proto, trace.flow_src_port, trace.flow_dst_port);
     let (path_id, new_path, path_changed) = bind_path(
-        tx, trace, &dst, &fkey, &fp, ts, local_id, &hop_nodes, opts.phase,
+        tx,
+        trace,
+        &dst,
+        &fkey,
+        &fp,
+        ts,
+        local_id,
+        &hop_nodes,
+        opts.phase,
+        opts.origin_id,
     )?;
 
     let record_from = match opts.phase {
@@ -1025,8 +1320,8 @@ fn ingest_tx(
         let edge_id = edge_into.get(idx).copied().flatten();
         tx.execute(
             "INSERT INTO observations
-                (ts, target_id, path_id, node_id, edge_id, ttl, rtt_us, responded, protocol, ip_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (ts, target_id, path_id, node_id, edge_id, ttl, rtt_us, responded, protocol, ip_version, origin_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 ts,
                 trace.target_id,
@@ -1038,6 +1333,7 @@ fn ingest_tx(
                 hop.responded as i64,
                 trace.proto.as_str(),
                 ip_version(dst) as i64,
+                opts.origin_id,
             ],
         )?;
     }
@@ -1152,7 +1448,9 @@ fn bind_path(
     local_id: i64,
     hop_nodes: &[(i64, PlannedHop, bool)],
     phase: IngestPhase,
+    origin_id: Option<i64>,
 ) -> Result<(i64, bool, bool)> {
+    let origin_match = origin_id.unwrap_or(0);
     let hops: Vec<(i64, PlannedHop)> = hop_nodes
         .iter()
         .map(|(id, hop, _)| (*id, hop.clone()))
@@ -1162,9 +1460,15 @@ fn bind_path(
             .query_row(
                 "SELECT id FROM paths
                  WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
-                   AND in_progress = 1
+                   AND in_progress = 1 AND COALESCE(origin_id, 0) = ?5
                  ORDER BY id DESC LIMIT 1",
-                params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
+                params![
+                    trace.target_id,
+                    dst.to_string(),
+                    trace.proto.as_str(),
+                    fkey,
+                    origin_match
+                ],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1177,7 +1481,7 @@ fn bind_path(
             insert_hops(tx, id, local_id, &hops)?;
             return Ok((id, false, false));
         }
-        let id = insert_path(tx, trace, dst, fkey, fp, ts)?;
+        let id = insert_path(tx, trace, dst, fkey, fp, ts, origin_id)?;
         tx.execute("UPDATE paths SET in_progress = 1 WHERE id = ?1", [id])?;
         insert_hops(tx, id, local_id, &hops)?;
         return Ok((id, true, false));
@@ -1187,9 +1491,15 @@ fn bind_path(
         tx.query_row(
             "SELECT id FROM paths
              WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
-               AND in_progress = 1
+               AND in_progress = 1 AND COALESCE(origin_id, 0) = ?5
              ORDER BY id DESC LIMIT 1",
-            params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
+            params![
+                trace.target_id,
+                dst.to_string(),
+                trace.proto.as_str(),
+                fkey,
+                origin_match
+            ],
             |r| r.get(0),
         )
         .optional()?
@@ -1201,9 +1511,15 @@ fn bind_path(
         .query_row(
             "SELECT id, fingerprint FROM paths
              WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
-               AND in_progress = 0
+               AND in_progress = 0 AND COALESCE(origin_id, 0) = ?5
              ORDER BY last_seen DESC, id DESC LIMIT 1",
-            params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
+            params![
+                trace.target_id,
+                dst.to_string(),
+                trace.proto.as_str(),
+                fkey,
+                origin_match
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -1244,12 +1560,12 @@ fn bind_path(
             (pid, false, false)
         }
         Some(_) => {
-            let id = insert_path(tx, trace, dst, fkey, fp, ts)?;
+            let id = insert_path(tx, trace, dst, fkey, fp, ts, origin_id)?;
             insert_hops(tx, id, local_id, &hops)?;
             (id, true, true)
         }
         None => {
-            let id = insert_path(tx, trace, dst, fkey, fp, ts)?;
+            let id = insert_path(tx, trace, dst, fkey, fp, ts, origin_id)?;
             insert_hops(tx, id, local_id, &hops)?;
             (id, true, false)
         }
@@ -1378,6 +1694,7 @@ fn recompute_fingerprint(tx: &Transaction<'_>, path_id: i64) -> Result<()> {
             let ph: Option<String> = r.get(2)?;
             Ok(match kind.as_str() {
                 "local" => "local".to_string(),
+                "origin" => format!("origin|{}", ph.unwrap_or_default()),
                 "ip" => format!("ip|{}", ip.unwrap_or_default()),
                 _ => ph.unwrap_or_default(),
             })
@@ -1399,11 +1716,12 @@ fn insert_path(
     fkey: &str,
     fp: &str,
     ts: i64,
+    origin_id: Option<i64>,
 ) -> Result<i64> {
     tx.execute(
         "INSERT INTO paths
-            (target_id, dst_addr, ip_version, protocol, flow_key, fingerprint, reached, first_seen, last_seen)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            (target_id, dst_addr, ip_version, protocol, flow_key, fingerprint, reached, first_seen, last_seen, origin_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
         params![
             trace.target_id,
             dst.to_string(),
@@ -1413,6 +1731,7 @@ fn insert_path(
             fp,
             trace.reached as i64,
             ts,
+            origin_id,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -1519,9 +1838,12 @@ fn graph_query(conn: &Connection, q: &GraphQuery) -> Result<GraphDto> {
                AND (?3 IS NULL OR t.host = ?3)
                AND (?4 IS NULL OR p.ip_version = ?4)
                AND (?5 IS NULL OR p.protocol = ?5)
+               AND (?6 IS NULL OR p.origin_id = ?6)
              ORDER BY h.path_id, h.pos",
         )?;
-        let rows = stmt.query_map(params![q.since_ms, q.until_ms, host, ver, proto], |r| {
+        let rows = stmt.query_map(
+            params![q.since_ms, q.until_ms, host, ver, proto, q.origin_id],
+            |r| {
             let ver_i: i64 = r.get(5)?;
             Ok(HopRef {
                 path_id: r.get(0)?,
@@ -1584,6 +1906,7 @@ fn graph_query(conn: &Connection, q: &GraphQuery) -> Result<GraphDto> {
             nodes: Vec::new(),
             edges: Vec::new(),
             possible_same: Vec::new(),
+            groups: Vec::new(),
             generated_at_ms: now_ms(),
         });
     }
@@ -1669,6 +1992,8 @@ fn graph_query(conn: &Connection, q: &GraphQuery) -> Result<GraphDto> {
             last_seen: row.last_seen,
             stale: is_stale(row.last_seen, q.until_ms, q.stale_after_ms),
             is_target,
+            domain_key: None,
+            domains: Vec::new(),
         });
     }
     out_nodes.sort_by(|a, b| a.min_ttl.cmp(&b.min_ttl).then(a.id.cmp(&b.id)));
@@ -1711,13 +2036,97 @@ fn graph_query(conn: &Connection, q: &GraphQuery) -> Result<GraphDto> {
     out_edges.sort_by_key(|e| e.id);
 
     let possible_same = possible_links(conn, &node_rows)?;
+    let groups = attach_domains(conn, &mut out_nodes)?;
 
     Ok(GraphDto {
         nodes: out_nodes,
         edges: out_edges,
         possible_same,
+        groups,
         generated_at_ms: now_ms(),
     })
+}
+
+fn attach_domains(conn: &Connection, nodes: &mut Vec<GraphNode>) -> Result<Vec<crate::model::DomainGroup>> {
+    use crate::model::DomainGroup;
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = nodes.iter().map(|n| n.id).collect();
+    let mut stmt = conn.prepare(
+        "SELECT m.leaf_id, d.id, d.label, d.domain_key, d.first_seen, d.last_seen
+         FROM domain_members m
+         JOIN nodes d ON d.id = m.domain_id
+         WHERE m.leaf_id = ?1",
+    )?;
+    let mut groups: BTreeMap<i64, DomainGroup> = BTreeMap::new();
+    let mut domain_seen: BTreeMap<i64, (i64, i64, u32)> = BTreeMap::new();
+    for id in ids {
+        let rows = stmt.query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (leaf_id, domain_id, label, key, first, last) = row?;
+            if let Some(node) = nodes.iter_mut().find(|n| n.id == leaf_id) {
+                node.domains.push(label.clone());
+                domain_seen
+                    .entry(domain_id)
+                    .and_modify(|(_, _, rank)| *rank = (*rank).max(node.rank))
+                    .or_insert((first, last, node.rank));
+            }
+            let group = groups.entry(domain_id).or_insert(DomainGroup {
+                id: domain_id,
+                domain: label,
+                key,
+                members: Vec::new(),
+            });
+            group.members.push(leaf_id);
+        }
+    }
+    for group in groups.values_mut() {
+        group.members.sort_unstable();
+        group.members.dedup();
+    }
+    for (domain_id, (first, last, rank)) in domain_seen {
+        let Some(group) = groups.get(&domain_id) else {
+            continue;
+        };
+        nodes.push(GraphNode {
+            id: domain_id,
+            kind: "domain".into(),
+            ip: None,
+            ip_version: None,
+            label: group.domain.clone(),
+            ptr: None,
+            asn: None,
+            as_name: None,
+            country: None,
+            city: None,
+            lat: None,
+            lon: None,
+            min_ttl: 0,
+            rank,
+            targets: vec![group.domain.clone()],
+            avg_rtt_us: None,
+            loss_pct: None,
+            first_seen: first,
+            last_seen: last,
+            stale: false,
+            is_target: false,
+            domain_key: Some(group.key.clone()),
+            domains: Vec::new(),
+        });
+    }
+    let mut out: Vec<DomainGroup> = groups.into_values().collect();
+    out.sort_by(|a, b| a.domain.cmp(&b.domain));
+    Ok(out)
 }
 
 /// Diamonds whose keys share an anchor and offset, on different target hosts.
@@ -1876,7 +2285,29 @@ fn load_node(conn: &Connection, id: i64) -> Result<Option<NodeRecord>> {
         targets: targets.into_iter().collect(),
         merged_into: row.merged_into,
         possible_same: notes_for_placeholder(conn, id)?,
+        domains: domains_of(conn, id)?,
+        members: members_of(conn, id)?,
     }))
+}
+
+fn domains_of(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.label FROM domain_members m
+         JOIN nodes d ON d.id = m.domain_id
+         WHERE m.leaf_id = ?1 ORDER BY d.label",
+    )?;
+    let rows = stmt.query_map([id], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn members_of(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(n.ip, n.label) FROM domain_members m
+         JOIN nodes n ON n.id = m.leaf_id
+         WHERE m.domain_id = ?1 ORDER BY n.ip",
+    )?;
+    let rows = stmt.query_map([id], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn notes_for_placeholder(conn: &Connection, id: i64) -> Result<Vec<crate::model::PossibleNote>> {
@@ -2023,6 +2454,7 @@ mod tests {
             since_ms: 0,
             until_ms: 10_000_000_000,
             stale_after_ms: 10_000_000_000,
+            origin_id: None,
         }
     }
 
@@ -2215,6 +2647,7 @@ mod tests {
                 since_ms: 0,
                 until_ms: 5_000,
                 stale_after_ms: 1_000,
+                origin_id: None,
             })
             .unwrap();
         assert!(graph
@@ -2493,6 +2926,140 @@ mod tests {
                 edge.target
             );
         }
+    }
+
+    #[test]
+    fn many_final_hops_share_one_domain_node() {
+        let (store, path) = temp_store();
+        let target = store.upsert_target("cnn.com", 60, true).unwrap();
+        let leaves = ["192.0.2.10", "192.0.2.11", "192.0.2.12"];
+        for (i, addr) in leaves.iter().enumerate() {
+            let ts = 1_000 + i as i64;
+            store
+                .ingest(
+                    &trace(
+                        target.id,
+                        "cnn.com",
+                        addr,
+                        vec![
+                            hop(1, Some("192.0.2.1"), Some(1)),
+                            hop(2, Some(addr), Some(5)),
+                        ],
+                        ts,
+                    ),
+                    &quiet(),
+                )
+                .unwrap();
+        }
+        // A second pass must not create another domain node.
+        store
+            .ingest(
+                &trace(
+                    target.id,
+                    "cnn.com",
+                    leaves[0],
+                    vec![
+                        hop(1, Some("192.0.2.1"), Some(1)),
+                        hop(2, Some(leaves[0]), Some(5)),
+                    ],
+                    9_000,
+                ),
+                &quiet(),
+            )
+            .unwrap();
+        let graph = store.graph(&window()).unwrap();
+        let domains: Vec<_> = graph.nodes.iter().filter(|n| n.kind == "domain").collect();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].label, "cnn.com");
+        assert_eq!(domains[0].domain_key.as_deref(), Some("dom|cnn.com"));
+        assert_eq!(graph.groups.len(), 1);
+        assert_eq!(graph.groups[0].members.len(), 3);
+        let leaf_nodes: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.ip.as_deref().is_some_and(|ip| leaves.contains(&ip)))
+            .collect();
+        assert_eq!(leaf_nodes.len(), 3);
+        assert!(leaf_nodes.iter().all(|n| n.domains == vec!["cnn.com".to_string()]));
+        assert!(leaf_nodes.iter().all(|n| n.is_target));
+        let detail = store.node(domains[0].id).unwrap().unwrap();
+        assert_eq!(detail.members.len(), 3);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn two_attachments_are_two_roots_and_do_not_share_a_leading_diamond() {
+        use crate::origin::OriginSnapshot;
+        let (store, path) = temp_store();
+        let target = store.upsert_target("example.com", 60, true).unwrap();
+        let home = OriginSnapshot {
+            iface: "wlan0".into(),
+            source: "10.0.0.8".into(),
+            gateway: "10.0.0.1".into(),
+            public_ip: Some("203.0.113.8".into()),
+            asn: Some(64500),
+            network_name: Some("Home".into()),
+        };
+        let cafe = OriginSnapshot {
+            iface: "wlan0".into(),
+            source: "192.168.1.20".into(),
+            gateway: "192.168.1.1".into(),
+            public_ip: None,
+            asn: None,
+            network_name: None,
+        };
+        let first = store.record_origin(&home, 1_000).unwrap();
+        assert!(!first.changed);
+        let second = store.record_origin(&cafe, 2_000).unwrap();
+        assert!(second.changed);
+        assert_ne!(first.node_id, second.node_id);
+        let opts_for = |o: &crate::store::OriginUpdate| IngestOpts {
+            origin_key: o.key.clone(),
+            origin_id: Some(o.id),
+            origin_node_id: Some(o.node_id),
+            origin_label: o.label.clone(),
+            ..quiet()
+        };
+        let silent = |ts| {
+            trace(
+                target.id,
+                "example.com",
+                "203.0.113.9",
+                vec![hop(1, None, None), hop(2, Some("203.0.113.9"), Some(8))],
+                ts,
+            )
+        };
+        store.ingest(&silent(3_000), &opts_for(&first)).unwrap();
+        store.ingest(&silent(4_000), &opts_for(&second)).unwrap();
+        let graph = store.graph(&window()).unwrap();
+        let roots: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "origin")
+            .collect();
+        assert_eq!(roots.len(), 2);
+        let diamonds: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "placeholder")
+            .collect();
+        assert_eq!(diamonds.len(), 2, "each origin keeps its own leading star");
+        let mut only_home = window();
+        only_home.origin_id = Some(first.id);
+        let filtered = store.graph(&only_home).unwrap();
+        assert_eq!(
+            filtered.nodes.iter().filter(|n| n.kind == "origin").count(),
+            1
+        );
+        assert_eq!(
+            filtered
+                .nodes
+                .iter()
+                .filter(|n| n.kind == "placeholder")
+                .count(),
+            1
+        );
+        cleanup(&path);
     }
 
     #[test]

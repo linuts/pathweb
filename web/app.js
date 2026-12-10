@@ -33,7 +33,7 @@ function binColor(ms) {
 }
 
 function rttColor(avgUs, kind) {
-  if (kind === "local") return "#e2a23a";
+  if (kind === "local" || kind === "origin") return "#e2a23a";
   if (kind === "placeholder") return UNKNOWN;
   if (avgUs == null) return NO_RTT;
   return binColor(avgUs / 1000);
@@ -64,7 +64,7 @@ function ago(ts) {
 
 function shortLabel(n) {
   if (n.kind === "placeholder") return "*";
-  if (n.kind === "local") return n.label || "this host";
+  if (n.kind === "local" || n.kind === "origin") return n.label || "this host";
   if (n.is_target) return n.label || n.ip || "target";
   const raw = (n.ptr || n.label || n.ip || "").replace(/\.$/, "");
   const head = raw.split(".")[0] || raw;
@@ -97,13 +97,15 @@ function windowParams() {
   if (target) q.set("target", target);
   if (ip) q.set("ip_version", ip);
   if (proto) q.set("protocol", proto);
+  const origin = $("f-origin") && $("f-origin").value;
+  if (origin) q.set("origin", origin);
   return { q, since, until };
 }
 
 function families(graph) {
   const fam = new Map();
   for (const n of graph.nodes) {
-    if (n.kind === "local") fam.set(n.id, "local");
+    if (n.kind === "local" || n.kind === "origin") fam.set(n.id, "local");
     else if (n.ip_version === 4 || n.ip_version === 6) fam.set(n.id, String(n.ip_version));
   }
   for (const e of graph.edges) {
@@ -118,13 +120,19 @@ function families(graph) {
 
 function toElements(graph) {
   const fam = families(graph);
+  const parentOf = new Map();
+  for (const group of graph.groups || []) {
+    for (const member of group.members) parentOf.set(String(member), String(group.id));
+  }
   const nodes = graph.nodes.map((n) => ({
     group: "nodes",
     data: {
       id: String(n.id),
-      label: shortLabel(n),
+      label: n.kind === "domain" ? n.label : shortLabel(n),
       full: n.label,
       kind: n.kind,
+      parent: n.kind === "domain" ? undefined : parentOf.get(String(n.id)),
+      domain: (n.domains && n.domains[0]) || "",
       color: rttColor(n.avg_rtt_us, n.kind),
       stale: !!n.stale,
       is_target: !!n.is_target,
@@ -206,7 +214,35 @@ function style() {
       },
     },
     {
-      selector: 'node[kind = "local"]',
+      selector: 'node[kind = "domain"]',
+      style: {
+        shape: "round-rectangle",
+        "background-color": "#e2a23a",
+        "background-opacity": 0.14,
+        "border-width": 1.5,
+        "border-color": "#e2a23a",
+        label: "data(label)",
+        "text-valign": "top",
+        "text-halign": "center",
+        "text-opacity": 1,
+        "font-size": 14,
+        padding: "14px",
+        "text-margin-y": -2,
+      },
+    },
+    {
+      selector: "node.domain-collapsed",
+      style: {
+        shape: "ellipse",
+        width: 64,
+        height: 64,
+        "background-opacity": 0.92,
+        "text-valign": "center",
+        padding: "0px",
+      },
+    },
+    {
+      selector: 'node[kind = "local"], node[kind = "origin"]',
       style: {
         shape: "round-rectangle",
         width: 40,
@@ -225,7 +261,7 @@ function style() {
       },
     },
     {
-      selector: "node[?is_target], node[kind = 'local'], node[kind = 'placeholder'], node:selected, node.hover, node.labels-on",
+      selector: "node[?is_target], node[kind = 'local'], node[kind = 'origin'], node[kind = 'placeholder'], node:selected, node.hover, node.labels-on",
       style: { "text-opacity": 1 },
     },
     {
@@ -525,6 +561,19 @@ async function refresh() {
     globalThis.cy = cy;
     cy.on("tap", "node", (ev) => {
       const node = ev.target;
+      if (node.data("kind") === "domain") {
+        const kids = node.children();
+        const collapse = kids.length && kids.every((k) => k.style("display") !== "none");
+        kids.style("display", collapse ? "none" : "element");
+        node.toggleClass("domain-collapsed", collapse);
+        if (collapse) {
+          const box = kids.boundingBox();
+          node.position({ x: (box.x1 + box.x2) / 2, y: (box.y1 + box.y2) / 2 });
+        } else if (window.PathwebViews) {
+          showView({ animate: true });
+        }
+        return;
+      }
       if (node.data("chain")) {
         if (window.PathwebViews) PathwebViews.expandChains(cy);
         chainsOn = false;
@@ -579,6 +628,17 @@ let liveSource = null;
 const seenFeed = new Set();
 let pendingHighlights = [];
 let mergeTimer = null;
+
+async function loadOrigins() {
+  const sel = $("f-origin");
+  if (!sel) return;
+  const data = await api("/api/origins");
+  const current = sel.value;
+  const rows = data.origins || [];
+  sel.innerHTML = '<option value="">all origins</option>' +
+    rows.map((o) => `<option value="${o.id}">${escapeText(o.label)}</option>`).join("");
+  if ([...sel.options].some((o) => o.value === current)) sel.value = current;
+}
 
 async function loadTargets() {
   const data = await api("/api/targets");
@@ -815,6 +875,8 @@ function renderNode(n, report) {
   $("d-sub").textContent = bits.join(" · ");
   const rows = [
     ["Kind", n.kind],
+    ["Domain", (n.domains && n.domains.length) ? n.domains.join(", ") : "—"],
+    ["Addresses", (n.members && n.members.length) ? n.members.join(", ") : "—"],
     ["TTL", ttlOf(n)],
     ["Column", columnOf(n)],
     ["PTR", n.ptr || "—"],
@@ -1146,7 +1208,10 @@ function onLive(ev) {
     target_removed: true,
     path_discovered: true,
   };
-  if (statusKinds[ev.kind]) loadTargets().catch(() => {});
+  if (statusKinds[ev.kind] || ev.kind === "origin_changed") {
+    loadTargets().catch(() => {});
+    loadOrigins().catch(() => {});
+  }
 }
 
 function connectLive() {
@@ -1187,6 +1252,7 @@ async function boot() {
     if (feed) feed.textContent = String(err.message || err);
   }
   try {
+    await loadOrigins();
     await loadTargets();
     await refresh();
     await refreshEvents();
@@ -1197,6 +1263,7 @@ async function boot() {
   connectLive();
   pollTimer = setInterval(() => {
     loadTargets().catch(() => {});
+    loadOrigins().catch(() => {});
   }, 1000);
   setInterval(() => {
     mergeGraph().catch(() => {});
@@ -1213,6 +1280,12 @@ function clearSelection() {
   $("panel-empty").hidden = false;
 }
 
+$("f-origin").addEventListener("change", () => {
+  clearSelection();
+  if (window.PathwebViews && cy) PathwebViews.clearHighlight(cy);
+  forceLayout = true;
+  refresh().catch(showErr);
+});
 $("f-target").addEventListener("change", () => {
   clearSelection();
   if (window.PathwebViews && cy) PathwebViews.clearHighlight(cy);

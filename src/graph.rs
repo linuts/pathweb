@@ -45,6 +45,9 @@ use crate::model::{canon, RawHop};
 pub enum Anchor {
     /// The machine running pathweb. There is no probe address for "here".
     Local,
+    /// The attachment this path was probed from. The string is an origin key
+    /// (`iface~source~gateway`), which contains no `|`.
+    Origin(String),
     Ip(IpAddr),
 }
 
@@ -52,6 +55,7 @@ impl Anchor {
     pub fn key(&self) -> String {
         match self {
             Anchor::Local => "local".to_string(),
+            Anchor::Origin(key) => key.clone(),
             Anchor::Ip(ip) => ip.to_string(),
         }
     }
@@ -93,7 +97,8 @@ pub fn parse_placeholder_key(key: &str) -> Option<(String, String, u8)> {
     if parts.next().is_some() || target.is_empty() || offset == 0 {
         return None;
     }
-    let anchor_ok = anchor == "local" || anchor.parse::<IpAddr>().is_ok();
+    let anchor_ok =
+        anchor == "local" || anchor.contains('~') || anchor.parse::<IpAddr>().is_ok();
     if !anchor_ok {
         return None;
     }
@@ -132,6 +137,9 @@ pub struct PlannedHop {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedTrace {
     pub hops: Vec<PlannedHop>,
+    /// `"local"` or an origin key. Included in the fingerprint so the same
+    /// flow from two attachments is two paths.
+    pub origin: String,
 }
 
 /// Plan `hops` toward `dst`.
@@ -139,17 +147,45 @@ pub struct PlannedTrace {
 /// Hops are ordered by TTL. If `dst` never appears as an address, it is
 /// appended so the path still ends on a real node (with no RTT).
 pub fn plan_trace(target: &str, hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
-    plan_inner(target, hops, dst, true)
+    plan_trace_from(target, "local", hops, dst, true)
+}
+
+/// Like [`plan_trace`], but silences before the first reply are anchored to
+/// `origin` instead of a single global local node. Pass `"local"` for the
+/// historical root.
+pub fn plan_trace_from(
+    target: &str,
+    origin: &str,
+    hops: &[RawHop],
+    dst: IpAddr,
+    append_dest: bool,
+) -> PlannedTrace {
+    plan_inner(target, origin, hops, dst, append_dest)
 }
 
 /// Plan a trace that is still in progress. The destination is not appended.
 /// Trailing stars already use the last responder and the offset, so finishing
 /// the round does not rename them.
 pub fn plan_trace_partial(target: &str, hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
-    plan_inner(target, hops, dst, false)
+    plan_trace_partial_from(target, "local", hops, dst)
 }
 
-fn plan_inner(target: &str, hops: &[RawHop], dst: IpAddr, append_dest: bool) -> PlannedTrace {
+pub fn plan_trace_partial_from(
+    target: &str,
+    origin: &str,
+    hops: &[RawHop],
+    dst: IpAddr,
+) -> PlannedTrace {
+    plan_inner(target, origin, hops, dst, false)
+}
+
+fn plan_inner(
+    target: &str,
+    origin: &str,
+    hops: &[RawHop],
+    dst: IpAddr,
+    append_dest: bool,
+) -> PlannedTrace {
     let dst = canon(dst);
     // A host that stops answering must not become thirty private stars per
     // destination. Keep a short tail; the rest is the same silence.
@@ -177,7 +213,7 @@ fn plan_inner(target: &str, hops: &[RawHop], dst: IpAddr, append_dest: bool) -> 
                     rtt_us: hop.rtt_us,
                     responded: hop.responded,
                     resolves: if hop.responded {
-                        Some(placeholder_for(target, hop.ttl, &responders))
+                        Some(placeholder_for(target, origin, hop.ttl, &responders))
                     } else {
                         None
                     },
@@ -198,7 +234,7 @@ fn plan_inner(target: &str, hops: &[RawHop], dst: IpAddr, append_dest: bool) -> 
             }
             None => PlannedHop {
                 ttl: hop.ttl,
-                id: HopId::Placeholder(placeholder_for(target, hop.ttl, &responders)),
+                id: HopId::Placeholder(placeholder_for(target, origin, hop.ttl, &responders)),
                 rtt_us: None,
                 responded: false,
                 resolves: None,
@@ -206,7 +242,14 @@ fn plan_inner(target: &str, hops: &[RawHop], dst: IpAddr, append_dest: bool) -> 
         })
         .collect();
 
-    PlannedTrace { hops: planned }
+    PlannedTrace {
+        hops: planned,
+        origin: if origin.is_empty() || origin == "local" {
+            "local".to_string()
+        } else {
+            origin.to_string()
+        },
+    }
 }
 
 /// How many silent hops to keep after the last reply. Past that, every
@@ -257,7 +300,12 @@ pub fn trim_unreached_tail(hops: &[RawHop], dst: IpAddr, max_tail: usize) -> Vec
 /// so the next round can tell "same route" from "route changed".
 pub fn fingerprint(planned: &PlannedTrace) -> String {
     let mut parts = Vec::with_capacity(planned.hops.len() + 1);
-    parts.push("local".to_string());
+    let root = if planned.origin == "local" {
+        "local".to_string()
+    } else {
+        format!("origin|{}", planned.origin)
+    };
+    parts.push(root);
     for hop in &planned.hops {
         parts.push(hop.id.key());
     }
@@ -304,7 +352,12 @@ fn normalize_hops(hops: &[RawHop], dst: IpAddr, append_dest: bool) -> Vec<RawHop
 /// Diamond for a silence at `ttl`. The last responder strictly before `ttl`
 /// is the anchor, and the offset is how many TTLs past that responder this
 /// hop sits. An answering hop and the silence it replaces share that key.
-fn placeholder_for(target: &str, ttl: u8, responders: &[(u8, IpAddr)]) -> PlaceholderKey {
+fn placeholder_for(
+    target: &str,
+    origin: &str,
+    ttl: u8,
+    responders: &[(u8, IpAddr)],
+) -> PlaceholderKey {
     let target = target.replace('|', "");
     let target = if target.is_empty() {
         "target".to_string()
@@ -319,7 +372,11 @@ fn placeholder_for(target: &str, ttl: u8, responders: &[(u8, IpAddr)]) -> Placeh
         },
         None => PlaceholderKey {
             target,
-            prev: Anchor::Local,
+            prev: if origin.is_empty() || origin == "local" {
+                Anchor::Local
+            } else {
+                Anchor::Origin(origin.to_string())
+            },
             offset: ttl.max(1),
         },
     }
@@ -406,6 +463,25 @@ mod tests {
         }
         assert_eq!(two.hops[3].id, HopId::Ip(ip("198.51.100.8")));
         assert_eq!(three.hops[4].id, HopId::Ip(ip("192.0.2.50")));
+    }
+
+    #[test]
+    fn silence_before_any_reply_is_anchored_to_the_origin() {
+        let plan = plan_trace_from(
+            "example.com",
+            "wlan0~10.0.0.8~10.0.0.1",
+            &[hop(1, None, false, None), hop(2, None, false, None)],
+            ip("192.0.2.55"),
+            true,
+        );
+        match &plan.hops[0].id {
+            HopId::Placeholder(k) => {
+                assert_eq!(k.encode(), "ph|example.com|wlan0~10.0.0.8~10.0.0.1|1");
+                assert!(matches!(k.prev, Anchor::Origin(_)));
+            }
+            other => panic!("expected an origin-anchored diamond, got {other:?}"),
+        }
+        assert!(fingerprint(&plan).starts_with("origin|wlan0~10.0.0.8~10.0.0.1>"));
     }
 
     #[test]

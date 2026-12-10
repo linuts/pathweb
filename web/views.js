@@ -88,7 +88,7 @@
     clearRouting(cy);
     const move = ctx.animate === false ? { animate: false, animationDuration: 0 } : motion(cy);
     const vertical = aspectRankDir(cy) === "TB";
-    const nodes = cy.nodes().filter((n) => !n.data("dummy") && !n.hasClass("chain-mid") && n.style("display") !== "none");
+    const nodes = cy.nodes().filter((n) => !n.data("dummy") && n.data("kind") !== "domain" && !n.hasClass("chain-mid") && n.style("display") !== "none");
     let maxRank = 0;
     nodes.forEach((n) => { maxRank = Math.max(maxRank, Number(n.data("rank") || 0)); });
     const lanes = new Map();
@@ -106,6 +106,19 @@
         return String(a).localeCompare(String(b));
       });
     });
+    const pullSiblings = (ids) => {
+      const blocks = [];
+      const seen = new Map();
+      ids.forEach((id) => {
+        const key = cy.getElementById(id).data("domain") || "";
+        if (!seen.has(key)) {
+          seen.set(key, []);
+          blocks.push(key);
+        }
+        seen.get(key).push(id);
+      });
+      return blocks.flatMap((key) => seen.get(key));
+    };
     const forward = new Map();
     const backward = new Map();
     const real = realEdges(cy).filter((e) => !e.data("feedback"));
@@ -120,6 +133,7 @@
     const rankList = [];
     for (let r = 0; r <= maxRank; r++) rankList.push(lanes.get(r) || []);
     orderRanks(rankList, forward, backward);
+    for (let r = 0; r < rankList.length; r++) rankList[r] = pullSiblings(rankList[r]);
 
     if (withDummies) {
       real.forEach((e) => {
@@ -147,6 +161,7 @@
         }
       });
       orderRanks(rankList, forward, backward);
+      for (let r = 0; r < rankList.length; r++) rankList[r] = pullSiblings(rankList[r]);
     }
 
     const gap = 118;

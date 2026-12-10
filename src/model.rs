@@ -227,6 +227,9 @@ pub struct GraphQuery {
     /// An edge whose last observation is older than this, relative to
     /// `until_ms`, is still returned but flagged stale so the UI can fade it.
     pub stale_after_ms: i64,
+    /// Limit the drawing to paths probed from this origin. Shared routers
+    /// that those paths use are still included.
+    pub origin_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -254,6 +257,11 @@ pub struct GraphNode {
     pub last_seen: i64,
     pub stale: bool,
     pub is_target: bool,
+    /// Set on a domain node. One value per domain, enforced by a unique index.
+    pub domain_key: Option<String>,
+    /// Domain names this address terminates. Empty for routers and for the
+    /// domain node itself.
+    pub domains: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -295,6 +303,15 @@ pub struct PossibleNote {
     pub offset: u8,
 }
 
+/// One domain and the final-hop addresses that point at it.
+#[derive(Clone, Debug, Serialize)]
+pub struct DomainGroup {
+    pub id: i64,
+    pub domain: String,
+    pub key: String,
+    pub members: Vec<i64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct GraphDto {
     pub nodes: Vec<GraphNode>,
@@ -302,6 +319,7 @@ pub struct GraphDto {
     /// Faint "possibly the same" hints between unknown hops. Empty when the
     /// window has no such pair.
     pub possible_same: Vec<PossibleSame>,
+    pub groups: Vec<DomainGroup>,
     pub generated_at_ms: i64,
 }
 
@@ -358,6 +376,10 @@ pub struct NodeRecord {
     /// Other targets' diamonds at the same anchor and offset. Empty for
     /// responding hops: those are confirmed addresses and already merged.
     pub possible_same: Vec<PossibleNote>,
+    /// Domain this address terminates, when it is a final hop.
+    pub domains: Vec<String>,
+    /// Addresses grouped under this node when it is a domain.
+    pub members: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

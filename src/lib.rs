@@ -31,6 +31,7 @@ pub mod events;
 pub mod graph;
 pub mod layout;
 pub mod model;
+pub mod origin;
 pub mod probe;
 pub mod sched;
 pub mod stats;
