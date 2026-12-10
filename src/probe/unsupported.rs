@@ -22,8 +22,20 @@ pub fn spawn(
 impl RealProber {
     pub async fn trace(
         &self,
-        _job: &super::TraceJob,
+        job: &super::TraceJob,
     ) -> Result<Vec<crate::model::RawTrace>, ProbeError> {
+        self.trace_with(job, |_trace: &crate::model::RawTrace| {})
+            .await
+    }
+
+    pub async fn trace_with<F>(
+        &self,
+        _job: &super::TraceJob,
+        _on_hop: F,
+    ) -> Result<Vec<crate::model::RawTrace>, ProbeError>
+    where
+        F: Fn(&crate::model::RawTrace) + Send + Sync + 'static,
+    {
         Err(ProbeError::Msg("live probes are Linux-only".into()))
     }
 }

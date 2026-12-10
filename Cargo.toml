@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 axum = "0.7"
+futures-core = "0.3"
 clap = { version = "4", features = ["derive"] }
 dns-lookup = "2"
 include_dir = "0.7"

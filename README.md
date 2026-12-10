@@ -57,6 +57,12 @@ A real capture (UDP/ICMP to google.com and wikipedia.org from this network). The
 
 ![Real paths to google.com and wikipedia.org](docs/screenshots/real-wikipedia.png)
 
+A target reached in 2 hops on one trace and 9 on another used to sit in the early column, so the long path drew backwards. Ranks are the longest path from the origin, and the target stays on the last column. The label is the observed TTL, which is no longer the column.
+
+![Before: the long path runs backwards](docs/screenshots/span-before.png)
+
+![After: both paths point forward](docs/screenshots/span-after.png)
+
 ## Watch real paths
 
 ```bash
@@ -74,7 +80,18 @@ Or skip the file and add hosts to the default database `pathweb.db`:
 ./target/release/pathweb daemon
 ```
 
-A running daemon notices new rows on its next tick. `target remove` disables probing and leaves the history in the graph.
+`target add` asks the running daemon to probe immediately and prints the dashboard URL. The daemon also accepts changes without a restart:
+
+```bash
+./target/release/pathweb target edit google.com --protocols udp --ip 4 --flows 2 --max-ttl 20 --timeout-ms 600
+./target/release/pathweb target pause yahoo.com
+./target/release/pathweb target scan yahoo.com          # one round, even while paused
+./target/release/pathweb target resume yahoo.com
+./target/release/pathweb target remove yahoo.com --keep
+./target/release/pathweb target remove old.example --purge --yes
+```
+
+`--keep` stops probing and leaves the paths in the graph. `--purge` deletes paths that only that host used; hops still used by another target stay. The dashboard has the same actions, and purge asks you to confirm. An empty `--protocols` or `--ip` clears that override so the host inherits the daemon config again.
 
 One trace, printed and stored:
 
@@ -88,13 +105,15 @@ The UI is served by the binary itself (no Node build, no CDN). It binds to `127.
 
 ## Dashboard
 
-- **Force** layout is the default. **By hop** places routers in columns by the smallest TTL where they were seen, which is easier to read on long paths.
+- **Layered** is the default view: hops sit in ranks by distance from the origin, with crossings reduced, and a shared trunk is drawn thicker. **Web** relaxes the same graph into a force layout so shared routers read as intersections. **Focus** re-roots the picture on a hop (double-click it, or use Focus here) and animates. The fisheye lens magnifies whatever is under the pointer. Switching views animates; it does not jump.
 - Filters: target, IPv4/IPv6, UDP/ICMP/TCP, and a time window.
 - Node and edge color is round-trip time from this host, on a viridis-style scale (yellow is fast, purple is slow). The legend is in the footer. The scale is sequential and distinguishable without relying on red/green.
 - **Diamonds** with a dashed border are unknown hops (`*`). A run of them after the last reply is shared by every target that went silent behind the same router, instead of a private chain per destination. Only three of those diamonds are kept; the target itself is still a node at the end.
 - The graph fills the window. Hop columns wrap onto extra bands when a path is wider than the screen, and branches are spaced vertically so the picture is not a flat ribbon. Labels show for the host, the targets, and unknown hops; other labels appear on hover or when you zoom in.
 - **Dashed, faded edges** were inside the time window but have not been seen within `stale_after_secs` (default 45 minutes). That is how a split shows up after two targets stop sharing a next hop, or after a peer change.
 - Click a hop for its identity (address, PTR, ASN if enrichment knows) and a candlestick chart: wick is min–max, body is average to p90, and the grey marks underneath are loss in that bucket. Edge clicks use the round trip of the hop the edge lands on. Traceroute cannot honestly measure the delay of a single link; the chart does not pretend to.
+- The page keeps an EventSource on `/api/live`. Each TTL is drawn as the reply (or the timeout) comes in, with a short highlight on the new hop, and the activity log under the legend grows at the same time. The target list shows probing, paused, the next-round countdown, how many paths were found, and the last error (a missing `CAP_NET_RAW`, a DNS failure, an unreachable address). Adding a host queues a round immediately.
+- The daemon's own log, at the default `info` level, is one line when a round starts (protocols and flow ids) and one when it finishes. Individual hops are `debug`.
 
 ## Configuration
 

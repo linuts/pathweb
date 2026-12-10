@@ -53,8 +53,9 @@ fn default_database() -> String {
     "pathweb.db".to_string()
 }
 
-/// Knobs for one probing round. The daemon reads these once at startup;
-/// change them in the file and restart.
+/// Knobs for one probing round. These are the defaults a target inherits.
+/// The dashboard and `target edit` can override them per host; the running
+/// daemon reads the override on the next round. `pps` is still process-wide.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProbeSettings {
     #[serde(default = "default_max_ttl")]

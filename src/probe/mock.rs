@@ -497,12 +497,20 @@ mod tests {
         assert_eq!(google.len(), 2);
         assert!(google[0].hops.iter().any(|h| h.addr.is_none()));
         assert_eq!(addrs(&google[0])[0], addrs(&yahoo[0])[0]);
-        let g0 = graph::fingerprint(&graph::plan_trace(&google[0].hops, google[0].dst));
-        let g1 = graph::fingerprint(&graph::plan_trace(&google[1].hops, google[1].dst));
+        let g0 = graph::fingerprint(&graph::plan_trace(
+            &google[0].target_host,
+            &google[0].hops,
+            google[0].dst,
+        ));
+        let g1 = graph::fingerprint(&graph::plan_trace(
+            &google[1].target_host,
+            &google[1].hops,
+            google[1].dst,
+        ));
         assert_ne!(g0, g1, "even and odd flows take different cores");
         // The shared prefix is the same identity string up to the split.
-        let planned0 = graph::plan_trace(&google[0].hops, google[0].dst);
-        let planned_y = graph::plan_trace(&yahoo[0].hops, yahoo[0].dst);
+        let planned0 = graph::plan_trace(&google[0].target_host, &google[0].hops, google[0].dst);
+        let planned_y = graph::plan_trace(&yahoo[0].target_host, &yahoo[0].hops, yahoo[0].dst);
         assert_eq!(planned0.hops[0].id, planned_y.hops[0].id);
         assert!(planned0
             .hops
@@ -575,13 +583,16 @@ mod tests {
             .find(|n| n.ip.as_deref() == Some("192.0.2.1"))
             .unwrap();
         assert_eq!(cpe.targets.len(), 2);
-        assert_eq!(
-            graph
-                .nodes
-                .iter()
-                .filter(|n| n.kind == "placeholder")
-                .count(),
-            1
+        let diamonds: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "placeholder")
+            .collect();
+        assert!(diamonds.len() >= 2, "each target keeps its own diamond");
+        assert!(diamonds.iter().all(|n| n.targets.len() == 1));
+        assert!(
+            !graph.possible_same.is_empty(),
+            "the same anchor and offset is a hint, not one node"
         );
         let _ = std::fs::remove_file(&path);
     }

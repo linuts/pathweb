@@ -8,26 +8,33 @@
 //!
 //! A hop that does not answer has no address. Using a fresh "star" node per
 //! trace would shatter the graph: every round would add ghosts and the edges
-//! between real routers would never line up. Instead a placeholder is named
-//! by the nearest *known* hop before it, the nearest known hop after it, and
-//! the TTL. The same silence on the same stretch of path reuses one node.
+//! between real routers would never line up. A placeholder is named only by
+//! the last router that did answer, how many hops past it this silence sits,
+//! and which target host the probe was for:
+//! `ph|{target host}|{last responder}|{offset}`. The next router is not part
+//! of the key, and neither is the resolved address of the name. A run of
+//! three stars after A toward one host is always A+1, A+2, A+3. Another
+//! trace to that same host with two stars after A and then B reuses A+1 and
+//! A+2 and branches from A+2 to B. The same silence toward a different host
+//! is a different diamond: a timeout does not prove it is the same router.
+//! The dashboard may draw a faint hint between those diamonds.
 //!
 //! The destination address is always known (we sent the probes there) even
-//! when it never replies, so a trailing run of stars is anchored to that
-//! address rather than to an open-ended "somewhere".
+//! when it never replies, so the path still ends on that node. It is not an
+//! anchor. A long trailing silence keeps at most [`MAX_UNREACHED_TAIL`]
+//! diamonds, using the same offset keys, so a tail and a hole that start at
+//! the same router share a prefix.
 //!
-//! When a later trace gets a reply at that TTL, the planned hop carries a
-//! `resolves` key equal to the placeholder that used to sit there. The store
-//! points the placeholder's edges at the real IP. Placeholders on either
-//! side keep their own keys; a change in who the neighbors are is a different
-//! uncertainty, and the old placeholder is left to go stale instead of being
-//! guessed into the wrong router.
+//! When a later trace gets a reply at that offset, the planned hop carries a
+//! `resolves` key for the diamond. The store records the address as its own
+//! node and leaves the diamond in place, because another trace may still be
+//! timing out there. Rewriting every path that used the diamond would invent
+//! a router those probes did not see.
 //!
 //! # What this does not do
 //!
-//! Two silent routers between different neighbor pairs stay distinct even if
-//! they might be the same box. Merging those would invent connectivity the
-//! probes did not show.
+//! Two stars at different offsets stay distinct even if they might be the
+//! same box. Merging those would invent connectivity the probes did not show.
 
 use std::net::IpAddr;
 
@@ -39,13 +46,6 @@ pub enum Anchor {
     /// The machine running pathweb. There is no probe address for "here".
     Local,
     Ip(IpAddr),
-    /// A hop list that is still growing. The next router is not known yet,
-    /// so the placeholder must not pretend the destination is the neighbor.
-    Pending,
-    /// The trace went silent and the destination never answered. The key
-    /// must not include that destination address: every target that dies
-    /// after the same router is the same unknown hop, not a private chain.
-    Unreached,
 }
 
 impl Anchor {
@@ -53,25 +53,51 @@ impl Anchor {
         match self {
             Anchor::Local => "local".to_string(),
             Anchor::Ip(ip) => ip.to_string(),
-            Anchor::Pending => "pending".to_string(),
-            Anchor::Unreached => "unreached".to_string(),
         }
     }
 }
 
 /// Identity of one silent hop. Encoded form is stored in SQLite and is part
-/// of path fingerprints, so the format is load-bearing: `ph|{prev}|{next}|{ttl}`.
+/// of path fingerprints, so the format is load-bearing:
+/// `ph|{target host}|{last}|{offset}`. `offset` is 1 for the hop immediately
+/// after `prev`. The target is the hostname the user is monitoring, not one
+/// resolved address: a name with many addresses is still one destination.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PlaceholderKey {
+    pub target: String,
     pub prev: Anchor,
-    pub next: Anchor,
-    pub ttl: u8,
+    pub offset: u8,
 }
 
 impl PlaceholderKey {
     pub fn encode(&self) -> String {
-        format!("ph|{}|{}|{}", self.prev.key(), self.next.key(), self.ttl)
+        format!("ph|{}|{}|{}", self.target, self.prev.key(), self.offset)
     }
+
+    /// Anchor and offset, without the target. Two keys with the same slot
+    /// might be the same silence; they are not treated as the same router.
+    pub fn slot(&self) -> String {
+        format!("{}|{}", self.prev.key(), self.offset)
+    }
+}
+
+/// Split a stored key. Returns None for older encodings.
+pub fn parse_placeholder_key(key: &str) -> Option<(String, String, u8)> {
+    let mut parts = key.split('|');
+    if parts.next()? != "ph" {
+        return None;
+    }
+    let target = parts.next()?.to_string();
+    let anchor = parts.next()?.to_string();
+    let offset: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || target.is_empty() || offset == 0 {
+        return None;
+    }
+    let anchor_ok = anchor == "local" || anchor.parse::<IpAddr>().is_ok();
+    if !anchor_ok {
+        return None;
+    }
+    Some((target, anchor, offset))
 }
 
 /// Who a planned hop *is* in the global graph.
@@ -112,18 +138,18 @@ pub struct PlannedTrace {
 ///
 /// Hops are ordered by TTL. If `dst` never appears as an address, it is
 /// appended so the path still ends on a real node (with no RTT).
-pub fn plan_trace(hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
-    plan_inner(hops, dst, true)
+pub fn plan_trace(target: &str, hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
+    plan_inner(target, hops, dst, true)
 }
 
-/// Plan a trace that is still in progress. The destination is not appended,
-/// and a trailing silence is anchored to [`Anchor::Pending`] so we do not
-/// draw a fake edge to the target before the probe has got there.
-pub fn plan_trace_partial(hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
-    plan_inner(hops, dst, false)
+/// Plan a trace that is still in progress. The destination is not appended.
+/// Trailing stars already use the last responder and the offset, so finishing
+/// the round does not rename them.
+pub fn plan_trace_partial(target: &str, hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
+    plan_inner(target, hops, dst, false)
 }
 
-fn plan_inner(hops: &[RawHop], dst: IpAddr, append_dest: bool) -> PlannedTrace {
+fn plan_inner(target: &str, hops: &[RawHop], dst: IpAddr, append_dest: bool) -> PlannedTrace {
     let dst = canon(dst);
     // A host that stops answering must not become thirty private stars per
     // destination. Keep a short tail; the rest is the same silence.
@@ -150,24 +176,29 @@ fn plan_inner(hops: &[RawHop], dst: IpAddr, append_dest: bool) -> PlannedTrace {
                     id: HopId::Ip(ip),
                     rtt_us: hop.rtt_us,
                     responded: hop.responded,
-                    resolves: Some(placeholder_for(hop.ttl, &responders, &hops)),
+                    resolves: if hop.responded {
+                        Some(placeholder_for(target, hop.ttl, &responders))
+                    } else {
+                        None
+                    },
                 }
             }
             Some(addr) => {
                 // An address we learned but that did not answer this round
-                // (mock loss). It is still that router.
+                // (mock loss). It is still that router. It does not claim the
+                // diamond, because this round did not actually hear it.
                 let ip = canon(addr);
                 PlannedHop {
                     ttl: hop.ttl,
                     id: HopId::Ip(ip),
                     rtt_us: hop.rtt_us,
                     responded: false,
-                    resolves: Some(placeholder_for(hop.ttl, &responders, &hops)),
+                    resolves: None,
                 }
             }
             None => PlannedHop {
                 ttl: hop.ttl,
-                id: HopId::Placeholder(placeholder_for(hop.ttl, &responders, &hops)),
+                id: HopId::Placeholder(placeholder_for(target, hop.ttl, &responders)),
                 rtt_us: None,
                 responded: false,
                 resolves: None,
@@ -270,39 +301,27 @@ fn normalize_hops(hops: &[RawHop], dst: IpAddr, append_dest: bool) -> Vec<RawHop
     dedup
 }
 
-/// Placeholder that represents TTL `ttl`, ignoring any known hop *at* that TTL
-/// (the comparisons are strict) so an IP hop and the silence it replaces share
-/// a key.
-/// A silence between two answering routers keeps the TTL, so two holes in
-/// the same gap stay distinct. A silence after the last answer uses the
-/// offset in that tail and [`Anchor::Unreached`], which is the same for
-/// every destination that died behind the same router.
-fn placeholder_for(ttl: u8, responders: &[(u8, IpAddr)], hops: &[RawHop]) -> PlaceholderKey {
-    let prev_ttl = responders
-        .iter()
-        .rev()
-        .find(|(t, _)| *t < ttl)
-        .map(|(t, _)| *t);
-    let prev = prev_ttl
-        .and_then(|t| responders.iter().find(|(rt, _)| *rt == t))
-        .map(|(_, ip)| Anchor::Ip(*ip))
-        .unwrap_or(Anchor::Local);
-    if let Some((_, ip)) = responders.iter().find(|(t, _)| *t > ttl) {
-        return PlaceholderKey {
-            prev,
-            next: Anchor::Ip(*ip),
-            ttl,
-        };
-    }
-    let after = prev_ttl.unwrap_or(0);
-    let gap = hops
-        .iter()
-        .filter(|h| h.ttl > after && h.ttl <= ttl && h.addr.is_none())
-        .count() as u8;
-    PlaceholderKey {
-        prev,
-        next: Anchor::Unreached,
-        ttl: gap.max(1),
+/// Diamond for a silence at `ttl`. The last responder strictly before `ttl`
+/// is the anchor, and the offset is how many TTLs past that responder this
+/// hop sits. An answering hop and the silence it replaces share that key.
+fn placeholder_for(target: &str, ttl: u8, responders: &[(u8, IpAddr)]) -> PlaceholderKey {
+    let target = target.replace('|', "");
+    let target = if target.is_empty() {
+        "target".to_string()
+    } else {
+        target
+    };
+    match responders.iter().rev().find(|(t, _)| *t < ttl) {
+        Some((prev_ttl, ip)) => PlaceholderKey {
+            target,
+            prev: Anchor::Ip(*ip),
+            offset: ttl.saturating_sub(*prev_ttl).max(1),
+        },
+        None => PlaceholderKey {
+            target,
+            prev: Anchor::Local,
+            offset: ttl.max(1),
+        },
     }
 }
 
@@ -332,24 +351,92 @@ mod tests {
             hop(2, None, false, None),
             hop(3, Some("198.51.100.1"), true, Some(8000)),
         ];
-        let a = plan_trace(&hops, dst);
-        let b = plan_trace(&hops, dst);
+        let a = plan_trace("example.com", &hops, dst);
+        let b = plan_trace("example.com", &hops, dst);
         assert_eq!(a, b);
         match &a.hops[1].id {
             HopId::Placeholder(k) => {
                 assert_eq!(k.prev, Anchor::Ip(ip("192.0.2.1")));
-                assert_eq!(k.next, Anchor::Ip(ip("198.51.100.1")));
-                assert_eq!(k.ttl, 2);
-                assert_eq!(k.encode(), "ph|192.0.2.1|198.51.100.1|2");
+                assert_eq!(k.offset, 1);
+                assert_eq!(k.encode(), "ph|example.com|192.0.2.1|1");
             }
             other => panic!("expected placeholder, got {other:?}"),
         }
+        // The hop after the hole is a different router, and it is not in the key.
+        assert!(matches!(a.hops[2].id, HopId::Ip(_)));
+    }
+
+    #[test]
+    fn three_unknowns_and_two_unknowns_share_a_prefix_then_fork() {
+        let three = plan_trace(
+            "example.com",
+            &[
+                hop(1, Some("192.0.2.1"), true, Some(1)),
+                hop(2, None, false, None),
+                hop(3, None, false, None),
+                hop(4, None, false, None),
+                hop(5, Some("192.0.2.50"), true, Some(10)),
+            ],
+            ip("192.0.2.50"),
+        );
+        let two = plan_trace(
+            "example.com",
+            &[
+                hop(1, Some("192.0.2.1"), true, Some(1)),
+                hop(2, None, false, None),
+                hop(3, None, false, None),
+                hop(4, Some("198.51.100.8"), true, Some(9)),
+            ],
+            ip("198.51.100.8"),
+        );
+        assert_eq!(three.hops[1].id, two.hops[1].id, "A+1");
+        assert_eq!(three.hops[2].id, two.hops[2].id, "A+2");
+        assert_ne!(three.hops[3].id, two.hops[3].id, "A+3 versus B");
+        match &three.hops[1].id {
+            HopId::Placeholder(k) => assert_eq!(k.encode(), "ph|example.com|192.0.2.1|1"),
+            other => panic!("A+1: {other:?}"),
+        }
+        match &three.hops[2].id {
+            HopId::Placeholder(k) => assert_eq!(k.encode(), "ph|example.com|192.0.2.1|2"),
+            other => panic!("A+2: {other:?}"),
+        }
+        match &three.hops[3].id {
+            HopId::Placeholder(k) => assert_eq!(k.encode(), "ph|example.com|192.0.2.1|3"),
+            other => panic!("A+3: {other:?}"),
+        }
+        assert_eq!(two.hops[3].id, HopId::Ip(ip("198.51.100.8")));
+        assert_eq!(three.hops[4].id, HopId::Ip(ip("192.0.2.50")));
+    }
+
+    #[test]
+    fn the_same_silence_toward_another_host_is_a_different_diamond() {
+        let hops = [
+            hop(1, Some("192.0.2.1"), true, Some(1)),
+            hop(2, None, false, None),
+            hop(3, None, false, None),
+        ];
+        let google = plan_trace("google.com", &hops, ip("192.0.2.55"));
+        let yahoo = plan_trace("yahoo.com", &hops, ip("198.51.100.80"));
+        assert_ne!(google.hops[1].id, yahoo.hops[1].id);
+        assert_ne!(google.hops[2].id, yahoo.hops[2].id);
+        match (&google.hops[1].id, &yahoo.hops[1].id) {
+            (HopId::Placeholder(a), HopId::Placeholder(b)) => {
+                assert_eq!(a.slot(), b.slot());
+                assert_eq!(a.offset, 1);
+                assert_eq!(a.encode(), "ph|google.com|192.0.2.1|1");
+                assert_eq!(b.encode(), "ph|yahoo.com|192.0.2.1|1");
+            }
+            other => panic!("expected two diamonds, got {other:?}"),
+        }
+        // The router that answered is still one identity.
+        assert_eq!(google.hops[0].id, yahoo.hops[0].id);
     }
 
     #[test]
     fn resolved_hop_carries_the_placeholder_it_replaces() {
         let dst = ip("192.0.2.55");
         let silent = plan_trace(
+            "example.com",
             &[
                 hop(1, Some("192.0.2.1"), true, Some(1)),
                 hop(2, None, false, None),
@@ -358,6 +445,7 @@ mod tests {
             dst,
         );
         let answered = plan_trace(
+            "example.com",
             &[
                 hop(1, Some("192.0.2.1"), true, Some(1)),
                 hop(2, Some("203.0.113.9"), true, Some(4000)),
@@ -379,19 +467,24 @@ mod tests {
     #[test]
     fn destination_is_appended_when_it_never_replies() {
         let dst = ip("192.0.2.55");
-        let plan = plan_trace(&[hop(1, Some("192.0.2.1"), true, Some(1))], dst);
+        let plan = plan_trace(
+            "example.com",
+            &[hop(1, Some("192.0.2.1"), true, Some(1))],
+            dst,
+        );
         assert_eq!(plan.hops.len(), 2);
         assert_eq!(plan.hops[1].id, HopId::Ip(dst));
         assert!(!plan.hops[1].responded);
-        // The gap between cpe and dest would be a different ttl; the appended
-        // node itself is the destination, not a placeholder.
-        assert!(plan.hops[1].resolves.is_some());
+        // The appended destination did not answer, so it must not claim the
+        // diamond that a star in that slot would use.
+        assert!(plan.hops[1].resolves.is_none());
     }
 
     #[test]
     fn trailing_stars_share_the_destination_anchor() {
         let dst = ip("192.0.2.55");
         let plan = plan_trace(
+            "example.com",
             &[
                 hop(1, Some("192.0.2.1"), true, Some(1)),
                 hop(2, None, false, None),
@@ -399,15 +492,15 @@ mod tests {
             ],
             dst,
         );
-        // hops: cpe, two stars, appended dest. The stars are the unreached
-        // tail, keyed by gap index, not by this destination.
+        // hops: cpe, two stars, appended dest. The stars are offsets from the
+        // last reply, not from this destination.
         assert_eq!(plan.hops.len(), 4);
-        for (idx, gap) in [(1usize, 1u8), (2, 2)] {
+        for (idx, offset) in [(1usize, 1u8), (2, 2)] {
             match &plan.hops[idx].id {
                 HopId::Placeholder(k) => {
-                    assert_eq!(k.next, Anchor::Unreached);
                     assert_eq!(k.prev, Anchor::Ip(ip("192.0.2.1")));
-                    assert_eq!(k.ttl, gap);
+                    assert_eq!(k.offset, offset);
+                    assert_eq!(k.encode(), format!("ph|example.com|192.0.2.1|{offset}"));
                 }
                 other => panic!("expected placeholder at {idx}, got {other:?}"),
             }
@@ -420,15 +513,18 @@ mod tests {
         for ttl in 2..30 {
             long.push(hop(ttl, None, false, None));
         }
-        let a = plan_trace(&long, ip("198.51.100.10"));
-        let b = plan_trace(&long, ip("203.0.113.20"));
+        let a = plan_trace("example.com", &long, ip("198.51.100.10"));
+        let b = plan_trace("example.com", &long, ip("203.0.113.20"));
         // last reply + 3 stars + the silent destination
         assert_eq!(a.hops.len(), 5, "a 28-star tail must collapse");
         assert_eq!(b.hops.len(), 5);
         for i in 1..4 {
             assert_eq!(a.hops[i].id, b.hops[i].id, "star {i} is shared");
             match &a.hops[i].id {
-                HopId::Placeholder(k) => assert_eq!(k.next, Anchor::Unreached),
+                HopId::Placeholder(k) => {
+                    assert_eq!(k.prev, Anchor::Ip(ip("192.0.2.1")));
+                    assert_eq!(k.offset, i as u8);
+                }
                 other => panic!("expected star, got {other:?}"),
             }
         }
@@ -439,6 +535,7 @@ mod tests {
     fn fingerprint_changes_when_a_hop_changes() {
         let dst = ip("192.0.2.55");
         let a = plan_trace(
+            "example.com",
             &[
                 hop(1, Some("192.0.2.1"), true, Some(1)),
                 hop(2, Some("203.0.113.10"), true, Some(1)),
@@ -446,6 +543,7 @@ mod tests {
             dst,
         );
         let b = plan_trace(
+            "example.com",
             &[
                 hop(1, Some("192.0.2.1"), true, Some(1)),
                 hop(2, Some("203.0.113.11"), true, Some(1)),
@@ -460,6 +558,7 @@ mod tests {
     fn canonicalizes_ipv4_mapped_ipv6() {
         let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         let plan = plan_trace(
+            "example.com",
             &[RawHop {
                 ttl: 1,
                 addr: Some(mapped),

@@ -8,19 +8,26 @@
 //! server-side sessions, so two browser tabs can look at different slices of
 //! the same database.
 
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use include_dir::{include_dir, Dir};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::model::{now_ms, validate_host, GraphQuery, Protocol};
-use crate::store::{LatencySubject, SqliteStore};
+use crate::events::{LiveHub, PathEvent};
+use crate::model::{now_ms, validate_host, GraphQuery, Protocol, Target};
+use crate::store::{LatencySubject, SqliteStore, TargetUpdate};
 
 static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web");
 
@@ -30,14 +37,22 @@ pub struct AppState {
     pub stale_after_ms: i64,
     pub default_bucket_ms: i64,
     pub demo: bool,
+    pub hub: LiveHub,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/health", get(health))
+        .route("/api/live", get(live))
         .route("/api/targets", get(list_targets).post(add_target))
-        .route("/api/targets/:host", axum::routing::delete(disable_target))
+        .route(
+            "/api/targets/:host",
+            patch(patch_target).delete(delete_target),
+        )
+        .route("/api/targets/:host/pause", post(pause_target))
+        .route("/api/targets/:host/resume", post(resume_target))
+        .route("/api/targets/:host/scan", post(scan_target))
         .route("/api/graph", get(graph))
         .route("/api/nodes/:id", get(node))
         .route("/api/nodes/:id/latency", get(node_latency))
@@ -45,6 +60,45 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(events))
         .route("/assets/*path", get(asset))
         .with_state(state)
+}
+
+async fn live(State(st): State<AppState>) -> Sse<LiveStream> {
+    let mut rx = st.hub.bus().subscribe_live();
+    let (tx, out) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => {
+                    let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
+                    Event::default().data(data)
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    Event::default().data(json!({"kind": "resync", "skipped": skipped}).to_string())
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if tx.send(Ok(event)).await.is_err() {
+                break;
+            }
+        }
+    });
+    Sse::new(LiveStream { rx: out }).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+struct LiveStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for LiveStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
 }
 
 async fn index() -> Response {
@@ -78,8 +132,25 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
 }
 
 async fn list_targets(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let targets = st.store.list_targets()?;
+    let targets: Vec<Value> = st.store.list_targets()?.iter().map(target_value).collect();
     Ok(Json(json!({ "targets": targets })))
+}
+
+fn target_value(target: &Target) -> Value {
+    let mut value = serde_json::to_value(target).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "next_probe_at_ms".into(),
+            json!(target.next_probe_at_ms(now_ms())),
+        );
+    }
+    value
+}
+
+fn publish(st: &AppState, event: &PathEvent) -> Result<(), ApiError> {
+    st.store.record_event(event)?;
+    st.hub.sync(&st.store)?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -97,20 +168,155 @@ async fn add_target(
     if !(5..=86_400).contains(&interval) {
         return Err(ApiError::bad("interval_secs must be between 5 and 86400"));
     }
-    let target = st.store.upsert_target(host, interval, true)?;
-    Ok(Json(json!({ "target": target })))
+    let target = st.store.add_target(host, interval)?;
+    publish(
+        &st,
+        &PathEvent::ProbeRequested {
+            ts_ms: now_ms(),
+            target: target.host.clone(),
+            summary: format!("queued a probe of {}", target.host),
+        },
+    )?;
+    Ok(Json(json!({ "target": target_value(&target) })))
 }
 
-async fn disable_target(
+#[derive(Deserialize, Default)]
+struct PatchBody {
+    interval_secs: Option<i64>,
+    protocols: Option<String>,
+    ip_versions: Option<String>,
+    flows: Option<Option<i64>>,
+    max_ttl: Option<Option<i64>>,
+    timeout_ms: Option<Option<i64>>,
+}
+
+async fn patch_target(
     State(st): State<AppState>,
     Path(host): Path<String>,
+    Json(body): Json<PatchBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let host = validate_host(&host).map_err(ApiError::bad)?;
-    let removed = st.store.set_enabled(host, false)?;
+    let host = validate_host(&host).map_err(ApiError::bad)?.to_string();
+    let update = TargetUpdate {
+        interval_secs: body.interval_secs,
+        protocols: body.protocols,
+        ip_versions: body.ip_versions,
+        flows: body.flows,
+        max_ttl: body.max_ttl,
+        timeout_ms: body.timeout_ms,
+    };
+    if update.is_empty() {
+        return Err(ApiError::bad("no fields to change"));
+    }
+    let update = update.normalized().map_err(ApiError::bad)?;
+    let Some(target) = st.store.update_target(&host, &update)? else {
+        return Err(ApiError::not_found("no such target"));
+    };
+    publish(
+        &st,
+        &PathEvent::TargetUpdated {
+            ts_ms: now_ms(),
+            target: host,
+            summary: format!("updated {}: every {}s", target.host, target.interval_secs),
+        },
+    )?;
+    Ok(Json(json!({ "target": target_value(&target) })))
+}
+
+#[derive(Deserialize)]
+struct DeleteQuery {
+    /// `true` deletes paths that only this target used. `false` keeps them.
+    purge: Option<bool>,
+}
+
+async fn delete_target(
+    State(st): State<AppState>,
+    Path(host): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let host = validate_host(&host).map_err(ApiError::bad)?.to_string();
+    let Some(purge) = q.purge else {
+        return Err(ApiError::bad(
+            "pass purge=true to delete history or purge=false to keep it",
+        ));
+    };
+    let removed = if purge {
+        st.store.purge_target(&host)?
+    } else {
+        st.store.archive_target(&host)?
+    };
     if !removed {
         return Err(ApiError::not_found("no such target"));
     }
-    Ok(Json(json!({ "disabled": host })))
+    let summary = if purge {
+        format!("removed {host} and deleted paths that only it used")
+    } else {
+        format!("stopped probing {host}. History stays in the graph")
+    };
+    publish(
+        &st,
+        &PathEvent::TargetRemoved {
+            ts_ms: now_ms(),
+            target: host.clone(),
+            purged: purge,
+            summary,
+        },
+    )?;
+    Ok(Json(json!({ "removed": host, "purged": purge })))
+}
+
+async fn pause_target(
+    State(st): State<AppState>,
+    Path(host): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_pause(&st, &host, true).await
+}
+
+async fn resume_target(
+    State(st): State<AppState>,
+    Path(host): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_pause(&st, &host, false).await
+}
+
+async fn set_pause(st: &AppState, host: &str, paused: bool) -> Result<Json<Value>, ApiError> {
+    let host = validate_host(host).map_err(ApiError::bad)?.to_string();
+    if !st.store.set_paused(&host, paused)? {
+        return Err(ApiError::not_found("no such target"));
+    }
+    let event = if paused {
+        PathEvent::TargetPaused {
+            ts_ms: now_ms(),
+            target: host.clone(),
+            summary: format!("paused {host}"),
+        }
+    } else {
+        PathEvent::TargetResumed {
+            ts_ms: now_ms(),
+            target: host.clone(),
+            summary: format!("resumed {host}"),
+        }
+    };
+    publish(st, &event)?;
+    Ok(Json(json!({ "host": host, "paused": paused })))
+}
+
+async fn scan_target(
+    State(st): State<AppState>,
+    Path(host): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let host = validate_host(&host).map_err(ApiError::bad)?.to_string();
+    if !st.store.request_probe(&host)? {
+        return Err(ApiError::not_found("no such target"));
+    }
+    publish(
+        &st,
+        &PathEvent::ProbeRequested {
+            ts_ms: now_ms(),
+            target: host.clone(),
+            summary: format!("scan now {host}"),
+        },
+    )?;
+    Ok(Json(json!({ "host": host, "probe_requested": true })))
 }
 
 #[derive(Deserialize)]
@@ -265,6 +471,7 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{EventBus, LiveHub};
     use crate::probe::mock::MockProber;
     use crate::store::IngestOpts;
     use axum::body::Body;
@@ -310,11 +517,13 @@ mod tests {
         ) {
             store.ingest(&trace, &opts).unwrap();
         }
+        let cursor = store.max_event_id().unwrap();
         AppState {
             store,
             stale_after_ms: 60_000,
             default_bucket_ms: 300_000,
             demo: true,
+            hub: LiveHub::new(EventBus::new(), cursor),
         }
     }
 
@@ -375,5 +584,85 @@ mod tests {
         let latency: Value = body_json(latency).await;
         assert!(latency["summary"]["samples"].as_u64().unwrap() >= 1);
         assert!(latency["summary"]["p90_us"].is_number() || latency["summary"]["p90_us"].is_null());
+    }
+
+    #[tokio::test]
+    async fn target_edits_pause_scan_and_delete_are_explicit() {
+        let app = router(state_with_mock());
+        let patched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/targets/google.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"interval_secs":45,"protocols":"udp","ip_versions":"4","flows":3,"max_ttl":16,"timeout_ms":500}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+        let patched: Value = body_json(patched).await;
+        assert_eq!(patched["target"]["interval_secs"], 45);
+        assert_eq!(patched["target"]["protocols"], "udp");
+        assert_eq!(patched["target"]["ip_versions"], "4");
+        assert_eq!(patched["target"]["flows"], 3);
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/targets/yahoo.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+
+        let paused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/targets/yahoo.com/pause")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), StatusCode::OK);
+
+        let scan = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/targets/yahoo.com/scan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan.status(), StatusCode::OK);
+        let scan: Value = body_json(scan).await;
+        assert_eq!(scan["probe_requested"], true);
+
+        let kept = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/targets/yahoo.com?purge=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept.status(), StatusCode::OK);
+        let kept: Value = body_json(kept).await;
+        assert_eq!(kept["purged"], false);
     }
 }

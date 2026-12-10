@@ -51,10 +51,11 @@
           <option value="all">all</option>
         </select>
       </label>
-      <label>Layout
+      <label>View
         <select id="f-layout">
-          <option value="cose" selected>force</option>
-          <option value="layered">by hop</option>
+          <option value="layered" selected>layered</option>
+          <option value="web">web</option>
+          <option value="ego">focus</option>
         </select>
       </label>
       <button type="button" id="relayout" title="Run the layout again">Relayout</button>
@@ -68,10 +69,17 @@
   </header>
   <main>
     <div id="stage">
+      <div id="crumbs" hidden></div>
       <div id="cy"></div>
       <p id="empty" hidden>No paths in this window yet. Add a target and let the daemon probe, or run <code>pathweb demo</code>.</p>
     </div>
     <aside id="panel">
+      <section id="targets" aria-label="Targets">
+        <div class="panel-head">
+          <h2>Targets</h2>
+        </div>
+        <div id="target-list"></div>
+      </section>
       <div id="panel-empty">
         <h2>Hop</h2>
         <p>Click a node for its round-trip candles, or an edge for the same chart on the hop it lands on.</p>
@@ -80,6 +88,7 @@
       <div id="panel-body" hidden>
         <div class="panel-head">
           <h2 id="d-title">—</h2>
+          <button type="button" id="focus-node" class="ghost" hidden>Focus here</button>
           <p id="d-sub"></p>
         </div>
         <dl id="d-facts"></dl>
@@ -104,9 +113,30 @@
   </main>
   <footer>
     <div id="legend"></div>
+    <label class="swatch possible-toggle" for="f-possible">
+      <input type="checkbox" id="f-possible" checked>
+      <i class="possible"></i>
+      possibly the same
+    </label>
+    <label class="swatch possible-toggle" for="f-chains">
+      <input type="checkbox" id="f-chains">
+      collapse chains
+    </label>
+    <label class="swatch possible-toggle" for="f-fisheye">
+      <input type="checkbox" id="f-fisheye">
+      fisheye
+    </label>
+    <div id="feed-head"><span id="live-flag">connecting</span> activity</div>
     <div id="feed" aria-live="polite" aria-label="Activity"></div>
   </footer>
+  <div id="dialog" hidden></div>
   <script src="/assets/vendor/cytoscape.min.js"></script>
+  <script src="/assets/vendor/dagre.min.js"></script>
+  <script src="/assets/vendor/cytoscape-dagre.js"></script>
+  <script src="/assets/vendor/layout-base.js"></script>
+  <script src="/assets/vendor/cose-base.js"></script>
+  <script src="/assets/vendor/cytoscape-fcose.js"></script>
+  <script src="/assets/views.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

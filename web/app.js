@@ -16,7 +16,10 @@ const UNKNOWN = "#9aa3b5";
 const $ = (id) => document.getElementById(id);
 
 let cy = null;
-let layoutName = "cose";
+let layoutName = "layered";
+let egoRoot = null;
+let crumbs = [];
+let chainsOn = false;
 let forceLayout = true;
 let selection = null;
 let lastBuckets = [];
@@ -126,6 +129,7 @@ function toElements(graph) {
       stale: !!n.stale,
       is_target: !!n.is_target,
       min_ttl: n.min_ttl,
+      rank: n.rank == null ? 0 : n.rank,
       family: fam.get(n.id) || "shared",
     },
   }));
@@ -138,9 +142,23 @@ function toElements(graph) {
       target: String(e.target),
       color: e.avg_rtt_us == null ? NO_RTT : binColor(e.avg_rtt_us / 1000),
       stale: !!e.stale,
+      possible: false,
+      seen: e.seen_count || 1,
+      feedback: !!e.feedback,
     },
   }));
-  return nodes.concat(edges);
+  const hints = (graph.possible_same || []).map((hint) => ({
+    group: "edges",
+    data: {
+      id: hint.id,
+      source: String(hint.source),
+      target: String(hint.target),
+      possible: true,
+      stale: false,
+      color: "#9eb0c6",
+    },
+  }));
+  return nodes.concat(edges, hints);
 }
 
 function style() {
@@ -149,7 +167,14 @@ function style() {
       selector: "node",
       style: {
         "background-color": "data(color)",
-        label: "data(label)",
+        label: (ele) => {
+          if (ele.data("dummy")) return "";
+          const name = ele.data("label") || "";
+          if (ele.data("kind") === "chain") return name;
+          const ttl = ele.data("min_ttl");
+          if (ttl == null || ele.data("kind") === "local" || ele.data("kind") === "origin") return name;
+          return name + " · " + ttl;
+        },
         color: "#e7edf5",
         "font-size": 13,
         "text-opacity": 0,
@@ -210,13 +235,65 @@ function style() {
     {
       selector: "edge",
       style: {
-        width: 3,
+        width: (ele) => {
+          const n = Number(ele.data("seen") || 1);
+          return Math.max(1.6, Math.min(8, 1.15 + Math.log2(n + 1) * 1.45));
+        },
         "line-color": "data(color)",
         "target-arrow-color": "data(color)",
         "target-arrow-shape": "triangle",
         "curve-style": "bezier",
         opacity: 0.9,
         "arrow-scale": 0.7,
+      },
+    },
+    {
+      selector: "edge[?feedback]",
+      style: {
+        width: 1.5,
+        opacity: 0.45,
+        "line-style": "dashed",
+        "line-dash-pattern": [2, 6],
+        "line-color": "#c47a8a",
+        "target-arrow-color": "#c47a8a",
+        "curve-style": "unbundled-bezier",
+        "control-point-distances": 48,
+        "control-point-weights": 0.5,
+      },
+    },
+    {
+      selector: "node[?dummy]",
+      style: {
+        width: 1,
+        height: 1,
+        opacity: 0,
+        label: "",
+        "events": "no",
+        "text-opacity": 0,
+      },
+    },
+    {
+      selector: "edge[?span]",
+      style: {
+        "curve-style": "straight",
+        "target-arrow-shape": "none",
+        opacity: 0.85,
+      },
+    },
+    {
+      selector: "edge[?spanEnd]",
+      style: { "target-arrow-shape": "triangle" },
+    },
+    {
+      selector: "edge[?possible]",
+      style: {
+        width: 1.5,
+        opacity: 0.45,
+        "line-style": "dotted",
+        "line-color": "#9eb0c6",
+        "target-arrow-shape": "none",
+        "curve-style": "bezier",
+        "z-index": 0,
       },
     },
     {
@@ -231,12 +308,46 @@ function style() {
       },
     },
     {
+      selector: "node.fresh",
+      style: {
+        "border-width": 4,
+        "border-color": "#f2c14e",
+        "border-style": "solid",
+        "text-opacity": 1,
+      },
+    },
+    {
+      selector: "edge.fresh",
+      style: {
+        width: 6,
+        opacity: 1,
+        "line-color": "#f2c14e",
+        "target-arrow-color": "#f2c14e",
+      },
+    },
+    {
       selector: "edge:selected",
       style: { width: 4, opacity: 1, "line-color": "#f4f7fb", "target-arrow-color": "#f4f7fb" },
     },
     {
       selector: ":selected",
       style: { "border-width": 3, "border-color": "#f4f7fb", "border-style": "solid" },
+    },
+    {
+      selector: "node.chain",
+      style: {
+        shape: "round-rectangle",
+        width: 78,
+        height: 28,
+        "background-color": "#31445c",
+        "text-opacity": 1,
+        "font-size": 12,
+        label: "data(label)",
+      },
+    },
+    {
+      selector: ".dim",
+      style: { opacity: 0.1 },
     },
   ];
 }
@@ -302,30 +413,94 @@ function syncLabels() {
   cy.nodes().toggleClass("labels-on", on);
 }
 
-function runLayout(elements) {
-  if (!cy) return;
-  cy.resize();
-  const wrap = layoutName !== "layered";
-  const { pos } = placeForViewport(elements, wrap);
-  cy.layout({
-    name: "preset",
-    fit: false,
-    animate: false,
-    positions: (node) => pos[node.id()] || { x: 0, y: 0 },
-  }).run();
-  cy.fit(undefined, 48);
-  const local = cy.nodes("[kind = 'local']");
-  // A wide ECMP fan must not shrink the shared trunk to specks. Stay zoomed
-  // in on this host and let the rest be a pan away.
-  if (cy.zoom() < 0.8 && local.nonempty()) {
-    cy.zoom(0.8);
-    const rp = local.renderedPosition();
-    cy.panBy({
-      x: cy.width() * 0.18 - rp.x,
-      y: cy.height() * 0.5 - rp.y,
+function swapElements(elements, relayout) {
+  const next = new Set(elements.map((el) => el.data.id));
+  const removed = cy.elements().filter((el) => {
+    if (el.data("synthetic") || el.data("chain")) return false;
+    return !next.has(el.id());
+  });
+  const fresh = [];
+  cy.batch(() => {
+    for (const el of elements) {
+      const have = cy.getElementById(el.data.id);
+      if (have.empty()) fresh.push(el);
+      else have.data(el.data);
+    }
+  });
+  const finish = () => {
+    removed.remove();
+    fresh.forEach((el) => {
+      const added = cy.add(el);
+      added.style("opacity", 0);
+      if (added.isNode()) {
+        const src = added.incomers("node").first();
+        const at = src.nonempty() ? src.position() : { x: 40, y: 40 };
+        added.position({ x: at.x + 28, y: at.y + 18 });
+      }
+      added.animate({ style: { opacity: 0.95 } }, { duration: 260 });
     });
+    if (relayout) showView({ animate: true });
+    else {
+      syncLabels();
+      applyPossible();
+    }
+  };
+  if (removed.nonempty() && removed.length < 500) {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      finish();
+    };
+    removed.animate({ style: { opacity: 0 } }, { duration: 220, complete: done });
+    setTimeout(done, 280);
+  } else {
+    finish();
   }
-  syncLabels();
+}
+
+function showView(opts) {
+  if (!cy || !window.PathwebViews) return;
+  opts = opts || {};
+  if (chainsOn) PathwebViews.collapseChains(cy);
+  else PathwebViews.expandChains(cy);
+  PathwebViews.onSettled = () => {
+    syncLabels();
+    applyPossible();
+    if ($("f-fisheye") && $("f-fisheye").checked) PathwebViews.setFisheye(cy, true);
+  };
+  PathwebViews.run(cy, layoutName, {
+    root: egoRoot,
+    animate: opts.animate !== false,
+    padding: 48,
+  });
+}
+
+function renderCrumbs() {
+  const box = $("crumbs");
+  if (!box) return;
+  if (layoutName !== "ego" || !crumbs.length) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  const parts = ['<button type="button" data-crumb="back">Back</button>'];
+  crumbs.forEach((c, i) => {
+    parts.push(`<button type="button" data-crumb="${i}">${escapeText(c.label)}</button>`);
+  });
+  box.innerHTML = parts.join("");
+}
+
+function focusNode(id, label) {
+  window.focusNode = focusNode;
+  layoutName = "ego";
+  $("f-layout").value = "ego";
+  egoRoot = String(id);
+  const last = crumbs[crumbs.length - 1];
+  if (!last || last.id !== egoRoot) crumbs.push({ id: egoRoot, label: label || id });
+  renderCrumbs();
+  showView({ animate: true });
 }
 
 async function refresh() {
@@ -348,21 +523,42 @@ async function refresh() {
     });
     // Local dashboard only. Lets the layout be inspected without a build tool.
     globalThis.cy = cy;
-    cy.on("tap", "node", (ev) => selectNode(ev.target.id()));
-    cy.on("tap", "edge", (ev) => selectEdge(ev.target.data("edgeId"), ev.target.id()));
+    cy.on("tap", "node", (ev) => {
+      const node = ev.target;
+      if (node.data("chain")) {
+        if (window.PathwebViews) PathwebViews.expandChains(cy);
+        chainsOn = false;
+        if ($("f-chains")) $("f-chains").checked = false;
+        showView({ animate: true });
+        return;
+      }
+      selectNode(node.id());
+      if (window.PathwebViews) PathwebViews.highlight(cy, node.id());
+      if (layoutName === "ego") focusNode(node.id(), node.data("label"));
+    });
+    cy.on("dbltap", "node", (ev) => {
+      if (ev.target.data("chain")) return;
+      focusNode(ev.target.id(), ev.target.data("label"));
+    });
+    cy.on("tap", (ev) => {
+      if (ev.target === cy && window.PathwebViews) PathwebViews.clearHighlight(cy);
+    });
+    cy.on("tap", "edge", (ev) => {
+      if (ev.target.data("possible") || ev.target.data("synthetic")) return;
+      selectEdge(ev.target.data("edgeId"), ev.target.id());
+    });
     cy.on("mouseover", "node", (ev) => ev.target.addClass("hover"));
     cy.on("mouseout", "node", (ev) => ev.target.removeClass("hover"));
     cy.on("zoom", syncLabels);
     window.addEventListener("resize", () => {
       if (!cy) return;
-      runLayout(currentElements());
+      clearTimeout(window._pathwebResize);
+      window._pathwebResize = setTimeout(() => showView({ animate: false }), 150);
     });
-    runLayout(elements);
+    showView({ animate: cy.nodes().length < 500 });
     forceLayout = false;
   } else if (forceLayout || idKey !== cy.scratch("idKey")) {
-    cy.elements().remove();
-    cy.add(elements);
-    runLayout(elements);
+    swapElements(elements, true);
     forceLayout = false;
   } else {
     cy.batch(() => {
@@ -378,14 +574,183 @@ async function refresh() {
   }
 }
 
+let targetRows = [];
+let liveSource = null;
+const seenFeed = new Set();
+let pendingHighlights = [];
+let mergeTimer = null;
+
 async function loadTargets() {
   const data = await api("/api/targets");
+  targetRows = data.targets || [];
   const sel = $("f-target");
   const current = sel.value;
-  const enabled = data.targets.filter((t) => t.enabled);
+  const visible = targetRows.filter((t) => t.enabled && !t.archived);
   sel.innerHTML = '<option value="">all targets</option>' +
-    enabled.map((t) => `<option value="${escapeAttr(t.host)}">${escapeText(t.host)}</option>`).join("");
+    visible.map((t) => `<option value="${escapeAttr(t.host)}">${escapeText(t.host)}</option>`).join("");
   if ([...sel.options].some((o) => o.value === current)) sel.value = current;
+  renderTargets();
+}
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m <= 0) return s + "s";
+  return m + "m " + String(r).padStart(2, "0") + "s";
+}
+
+function targetState(t) {
+  if (t.archived) return { cls: "archived", label: "archived" };
+  if (t.status === "probing") return { cls: "probing", label: "probing now" };
+  if (t.probe_requested) return { cls: "starting", label: "starting" };
+  if (t.paused) return { cls: "paused", label: "paused" };
+  if (!t.enabled) return { cls: "", label: "off" };
+  if (t.next_probe_at_ms) {
+    const sec = Math.round((t.next_probe_at_ms - Date.now()) / 1000);
+    if (sec <= 0) return { cls: "starting", label: "due" };
+    return { cls: "", label: "next " + fmtDur(sec) };
+  }
+  return { cls: "", label: "idle" };
+}
+
+function renderTargets() {
+  const box = $("target-list");
+  if (!box) return;
+  if (!targetRows.length) {
+    box.innerHTML = '<p class="note">No targets yet. Add a host above.</p>';
+    return;
+  }
+  box.innerHTML = targetRows.map((t) => {
+    const st = targetState(t);
+    const proto = t.protocols || "protocols: default";
+    const ip = t.ip_versions ? ("v" + String(t.ip_versions).replace(/,/g, "+v")) : "ip: default";
+    const flows = t.flows == null ? "flows: default" : (t.flows + " flows");
+    const ttl = t.max_ttl == null ? "ttl: default" : ("ttl " + t.max_ttl);
+    const timeout = t.timeout_ms == null ? "timeout: default" : (t.timeout_ms + " ms");
+    const err = t.last_error ? `<div class="err">${escapeText(t.last_error)}</div>` : "";
+    const actions = t.archived ? "" : `
+      <div class="actions">
+        <button type="button" class="ghost" data-act="scan" data-host="${escapeAttr(t.host)}">Scan</button>
+        <button type="button" class="ghost" data-act="${t.paused ? "resume" : "pause"}" data-host="${escapeAttr(t.host)}">${t.paused ? "Resume" : "Pause"}</button>
+        <button type="button" class="ghost" data-act="edit" data-host="${escapeAttr(t.host)}">Edit</button>
+        <button type="button" class="danger" data-act="delete" data-host="${escapeAttr(t.host)}">Delete</button>
+      </div>`;
+    return `<article class="target" data-host="${escapeAttr(t.host)}">
+      <div class="top"><span class="host">${escapeText(t.host)}</span><span class="chip ${st.cls}">${escapeText(st.label)}</span></div>
+      <div class="meta">${t.path_count} paths · every ${t.interval_secs}s · ${escapeText(proto)} · ${escapeText(ip)} · ${escapeText(flows)} · ${escapeText(ttl)} · ${escapeText(timeout)}</div>
+      ${err}
+      ${actions}
+    </article>`;
+  }).join("");
+}
+
+function closeDialog() {
+  const dlg = $("dialog");
+  dlg.hidden = true;
+  dlg.innerHTML = "";
+}
+
+function openDelete(t) {
+  const dlg = $("dialog");
+  dlg.hidden = false;
+  dlg.innerHTML = `
+    <div class="card" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+      <h2 id="dlg-title">Remove ${escapeText(t.host)}?</h2>
+      <p>Keep leaves every path in the graph and stops probing. Purge deletes paths that only this host used. Hops that another target still uses stay.</p>
+      <div class="dialog-actions">
+        <button type="button" class="ghost" id="dlg-cancel">Cancel</button>
+        <button type="button" class="ghost" id="dlg-keep">Keep history</button>
+        <button type="button" class="danger" id="dlg-purge">Purge history</button>
+      </div>
+    </div>`;
+  $("dlg-cancel").onclick = closeDialog;
+  $("dlg-keep").onclick = () => removeTarget(t.host, false);
+  $("dlg-purge").onclick = () => removeTarget(t.host, true);
+}
+
+async function removeTarget(host, purge) {
+  await api("/api/targets/" + encodeURIComponent(host) + "?purge=" + (purge ? "true" : "false"), { method: "DELETE" });
+  closeDialog();
+  if ($("f-target").value === host) {
+    $("f-target").value = "";
+    forceLayout = true;
+    await refresh();
+  }
+  await loadTargets();
+}
+
+function openEdit(t) {
+  const dlg = $("dialog");
+  dlg.hidden = false;
+  const protocols = String(t.protocols || "").split(",").filter(Boolean);
+  const versions = String(t.ip_versions || "").split(",").filter(Boolean);
+  const on = (list, name) => (list.includes(name) ? "checked" : "");
+  dlg.innerHTML = `
+    <form class="card" id="edit-form" role="dialog" aria-modal="true" aria-labelledby="edit-title">
+      <h2 id="edit-title">Edit ${escapeText(t.host)}</h2>
+      <p>Blank override fields inherit the daemon config. The running daemon uses the new values on the next round.</p>
+      <div class="fields">
+        <label>Interval seconds
+          <input name="interval_secs" type="number" min="5" max="86400" value="${t.interval_secs}" required>
+        </label>
+        <label>Flows
+          <input name="flows" type="number" min="1" max="32" value="${t.flows == null ? "" : t.flows}" placeholder="default">
+        </label>
+        <label>Max TTL
+          <input name="max_ttl" type="number" min="1" max="64" value="${t.max_ttl == null ? "" : t.max_ttl}" placeholder="default">
+        </label>
+        <label>Timeout ms
+          <input name="timeout_ms" type="number" min="50" max="30000" value="${t.timeout_ms == null ? "" : t.timeout_ms}" placeholder="default">
+        </label>
+        <label>Protocols
+          <span class="checks">
+            <label><input type="checkbox" name="proto" value="udp" ${on(protocols, "udp")}>UDP</label>
+            <label><input type="checkbox" name="proto" value="icmp" ${on(protocols, "icmp")}>ICMP</label>
+            <label><input type="checkbox" name="proto" value="tcp" ${on(protocols, "tcp")}>TCP</label>
+          </span>
+        </label>
+        <label>IP version
+          <span class="checks">
+            <label><input type="checkbox" name="ver" value="4" ${on(versions, "4")}>v4</label>
+            <label><input type="checkbox" name="ver" value="6" ${on(versions, "6")}>v6</label>
+          </span>
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="ghost" id="edit-cancel">Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>`;
+  $("edit-cancel").onclick = closeDialog;
+  $("edit-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const protos = [...form.querySelectorAll('input[name="proto"]:checked')].map((el) => el.value);
+    const vers = [...form.querySelectorAll('input[name="ver"]:checked')].map((el) => el.value);
+    const num = (name) => {
+      const raw = form.elements[name].value.trim();
+      return raw === "" ? null : Number(raw);
+    };
+    try {
+      await api("/api/targets/" + encodeURIComponent(t.host), {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          interval_secs: Number(form.elements.interval_secs.value),
+          protocols: protos.join(","),
+          ip_versions: vers.join(","),
+          flows: num("flows"),
+          max_ttl: num("max_ttl"),
+          timeout_ms: num("timeout_ms"),
+        }),
+      });
+      closeDialog();
+      await loadTargets();
+    } catch (err) {
+      showErr(err);
+    }
+  };
 }
 
 function escapeText(s) {
@@ -436,6 +801,12 @@ async function loadSelection(refitChart) {
 function renderNode(n, report) {
   $("panel-empty").hidden = true;
   $("panel-body").hidden = false;
+  const focusBtn = $("focus-node");
+  if (focusBtn) {
+    focusBtn.hidden = false;
+    focusBtn.dataset.id = String(n.id);
+    focusBtn.dataset.label = n.label || n.ip || "hop";
+  }
   $("d-title").textContent = n.kind === "placeholder" ? "Unknown hop" : (n.label || n.ip || "hop");
   const bits = [];
   if (n.ip) bits.push(n.ip);
@@ -444,6 +815,8 @@ function renderNode(n, report) {
   $("d-sub").textContent = bits.join(" · ");
   const rows = [
     ["Kind", n.kind],
+    ["TTL", ttlOf(n)],
+    ["Column", columnOf(n)],
     ["PTR", n.ptr || "—"],
     ["ASN", n.asn ? "AS" + n.asn + (n.as_name ? " " + n.as_name : "") : "—"],
     ["Place", [n.city, n.country].filter(Boolean).join(", ") || "—"],
@@ -451,6 +824,9 @@ function renderNode(n, report) {
     ["First seen", ago(n.first_seen)],
     ["Last seen", ago(n.last_seen)],
   ];
+  if (n.kind === "placeholder") {
+    rows.push(["Maybe", possibleText(n)]);
+  }
   $("d-facts").innerHTML = rows.map(([k, v]) => `<dt>${escapeText(k)}</dt><dd>${escapeText(v)}</dd>`).join("");
   renderStats(report.summary);
   lastBuckets = report.buckets || [];
@@ -461,6 +837,7 @@ function renderNode(n, report) {
 function renderEdge(report) {
   $("panel-empty").hidden = true;
   $("panel-body").hidden = false;
+  if ($("focus-node")) $("focus-node").hidden = true;
   $("d-title").textContent = (selection && selection.caption) || "Edge";
   $("d-sub").textContent = selection && selection.stale
     ? "Dashed: not seen recently. Round trip is to the hop this edge lands on."
@@ -470,6 +847,32 @@ function renderEdge(report) {
   lastBuckets = report.buckets || [];
   drawCandles($("chart"), lastBuckets);
   $("chart-caption").textContent = caption(report.summary);
+}
+
+function ttlOf(n) {
+  const ele = window.cy && window.cy.getElementById(String(n.id));
+  if (ele && ele.nonempty() && ele.data("min_ttl") != null && n.kind !== "local") {
+    return String(ele.data("min_ttl"));
+  }
+  return "—";
+}
+function columnOf(n) {
+  const ele = window.cy && window.cy.getElementById(String(n.id));
+  if (ele && ele.nonempty() && ele.data("rank") != null) return String(ele.data("rank"));
+  return "—";
+}
+function possibleText(n) {
+  const notes = n.possible_same || [];
+  if (!notes.length) return "—";
+  return notes
+    .map((p) => "possibly the same as the unknown hop on the path to " + p.target)
+    .join("; ");
+}
+
+function applyPossible() {
+  if (!cy) return;
+  const on = $("f-possible") && $("f-possible").checked;
+  cy.edges("[?possible]").style("display", on ? "element" : "none");
 }
 
 function renderStats(s) {
@@ -608,25 +1011,166 @@ function buildLegend() {
   $("legend").innerHTML = parts.join("");
 }
 
+function feedKey(ev) {
+  return [ev.ts_ms || "", ev.kind || "", ev.summary || ""].join("|");
+}
+
+function pushFeed(ev, newest) {
+  const feed = $("feed");
+  if (!feed || !ev) return;
+  const key = feedKey(ev);
+  if (seenFeed.has(key)) return;
+  seenFeed.add(key);
+  const row = document.createElement("div");
+  row.className = "row" + (ev.kind === "hop_observed" ? " hop" : "");
+  const when = new Date(ev.ts_ms || Date.now()).toLocaleTimeString();
+  row.innerHTML = `<strong>${escapeText(when)}</strong> ${escapeText(ev.summary || ev.kind || "")}`;
+  if (newest && feed.firstChild) feed.insertBefore(row, feed.firstChild);
+  else feed.appendChild(row);
+  while (feed.children.length > 80) feed.removeChild(feed.lastChild);
+}
+
 async function refreshEvents() {
   const feed = $("feed");
   if (!feed) return;
   try {
     const data = await api("/api/events?limit=40");
     const rows = data.events || [];
+    feed.innerHTML = "";
+    seenFeed.clear();
     if (!rows.length) {
-      feed.innerHTML = '<div class="row">No activity yet. A probe round will list each hop here.</div>';
+      feed.innerHTML = '<div class="row">No activity yet. A probe round lists each hop here as it returns.</div>';
       return;
     }
-    feed.innerHTML = rows
-      .map((e) => {
-        const when = new Date(e.ts_ms).toLocaleTimeString();
-        return `<div class="row"><strong>${escapeText(when)}</strong> ${escapeText(e.summary || e.kind)}</div>`;
-      })
-      .join("");
+    for (const ev of rows) pushFeed(ev, false);
   } catch (err) {
     feed.textContent = String(err.message || err);
   }
+}
+
+function scheduleMerge(highlight) {
+  if (highlight) pendingHighlights.push(highlight);
+  clearTimeout(mergeTimer);
+  mergeTimer = setTimeout(() => {
+    mergeGraph().catch(showErr);
+  }, 60);
+}
+
+async function mergeGraph() {
+  const highlights = pendingHighlights.splice(0);
+  const { q } = windowParams();
+  const graph = await api("/api/graph?" + q.toString());
+  const elements = toElements(graph);
+  if (!cy) {
+    await refresh();
+    return;
+  }
+  const seen = new Set(elements.map((el) => el.data.id));
+  const appeared = [];
+  cy.batch(() => {
+    for (const el of elements) {
+      const have = cy.getElementById(el.data.id);
+      if (have.empty()) {
+        const added = cy.add(el);
+        appeared.push(added);
+        if (added.isNode()) {
+          const src = added.incomers("node").first();
+          const at = src.nonempty() ? src.position() : { x: 48, y: 48 };
+          added.position(at);
+        }
+      } else {
+        have.data(el.data);
+      }
+    }
+    cy.elements().forEach((el) => {
+      if (el.data("synthetic") || el.data("chain")) return;
+      if (!seen.has(el.id())) el.remove();
+    });
+  });
+  appeared.forEach((el) => {
+    el.addClass("fresh");
+    el.animate({ style: { opacity: 0.95 } }, { duration: 240 });
+  });
+  cy.scratch("idKey", elements.map((e) => e.data.id).sort().join(","));
+  $("empty").hidden = cy.elements().length > 0;
+  syncLabels();
+  applyPossible();
+  for (const h of highlights) flash(h);
+}
+
+function flash(h) {
+  if (!cy || !h) return;
+  let els = cy.collection();
+  if (h.node_id != null) els = els.union(cy.getElementById(String(h.node_id)));
+  if (h.edge_id != null) els = els.union(cy.getElementById("e" + h.edge_id));
+  if (h.ip) {
+    cy.nodes().forEach((n) => {
+      if (n.data("full") === h.ip || n.data("label") === h.ip) els = els.union(n);
+    });
+  }
+  if (els.empty()) return;
+  els.addClass("fresh");
+  setTimeout(() => els.removeClass("fresh"), 2500);
+}
+
+function onLive(ev) {
+  if (!ev || ev.kind === "resync") {
+    scheduleMerge(null);
+    refreshEvents().catch(() => {});
+    loadTargets().catch(() => {});
+    return;
+  }
+  pushFeed(ev, true);
+  const graphKinds = {
+    hop_observed: true,
+    new_edge: true,
+    placeholder_resolved: true,
+    path_discovered: true,
+    path_changed: true,
+  };
+  if (graphKinds[ev.kind]) {
+    scheduleMerge({
+      node_id: ev.node_id,
+      edge_id: ev.edge_id,
+      ip: ev.ip || null,
+    });
+  }
+  const statusKinds = {
+    probe_started: true,
+    probe_completed: true,
+    probe_failed: true,
+    probe_requested: true,
+    target_paused: true,
+    target_resumed: true,
+    target_updated: true,
+    target_removed: true,
+    path_discovered: true,
+  };
+  if (statusKinds[ev.kind]) loadTargets().catch(() => {});
+}
+
+function connectLive() {
+  if (liveSource) liveSource.close();
+  const flag = $("live-flag");
+  const es = new EventSource("/api/live");
+  liveSource = es;
+  es.onopen = () => {
+    if (flag) {
+      flag.textContent = "live";
+      flag.className = "live";
+    }
+  };
+  es.onmessage = (msg) => {
+    let ev = null;
+    try { ev = JSON.parse(msg.data); } catch (_err) { return; }
+    onLive(ev);
+  };
+  es.onerror = () => {
+    if (flag) {
+      flag.textContent = "reconnecting";
+      flag.className = "down";
+    }
+  };
 }
 
 async function boot() {
@@ -650,31 +1194,85 @@ async function boot() {
     $("empty").hidden = false;
     $("empty").textContent = String(err.message || err);
   }
+  connectLive();
   pollTimer = setInterval(() => {
-    refresh().catch((err) => { const feed = $("feed"); if (feed) feed.textContent = String(err.message || err); });
-    refreshEvents().catch(() => {});
-  }, 5000);
+    loadTargets().catch(() => {});
+  }, 1000);
+  setInterval(() => {
+    mergeGraph().catch(() => {});
+  }, 8000);
 }
 
 function clearSelection() {
   selection = null;
   if (cy) cy.elements().unselect();
+  if (window.PathwebViews && cy) PathwebViews.clearHighlight(cy);
+  const focusBtn = $("focus-node");
+  if (focusBtn) focusBtn.hidden = true;
   $("panel-body").hidden = true;
   $("panel-empty").hidden = false;
 }
 
-$("f-target").addEventListener("change", () => { clearSelection(); forceLayout = true; refresh().catch(showErr); });
+$("f-target").addEventListener("change", () => {
+  clearSelection();
+  if (window.PathwebViews && cy) PathwebViews.clearHighlight(cy);
+  forceLayout = true;
+  refresh().catch(showErr);
+});
 $("f-ip").addEventListener("change", () => { clearSelection(); forceLayout = true; refresh().catch(showErr); });
 $("f-proto").addEventListener("change", () => { clearSelection(); forceLayout = true; refresh().catch(showErr); });
 $("f-window").addEventListener("change", () => { forceLayout = true; refresh().then(() => loadSelection(true)).catch(showErr); });
 $("f-layout").addEventListener("change", () => {
   layoutName = $("f-layout").value;
-  forceLayout = true;
-  refresh().catch(showErr);
+  if (layoutName !== "ego") {
+    crumbs = [];
+    egoRoot = null;
+  } else if (selection && selection.kind === "node") {
+    egoRoot = selection.id;
+  }
+  renderCrumbs();
+  if (cy) showView({ animate: true });
 });
 $("f-bucket").addEventListener("change", () => loadSelection(true).catch(showErr));
+$("f-possible").addEventListener("change", applyPossible);
+$("f-chains").addEventListener("change", () => {
+  chainsOn = $("f-chains").checked;
+  if (cy) showView({ animate: true });
+});
+$("f-fisheye").addEventListener("change", () => {
+  if (cy && window.PathwebViews) PathwebViews.setFisheye(cy, $("f-fisheye").checked);
+});
+$("focus-node").addEventListener("click", () => {
+  const btn = $("focus-node");
+  if (btn.dataset.id) focusNode(btn.dataset.id, btn.dataset.label);
+});
+$("crumbs").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-crumb]");
+  if (!btn) return;
+  if (btn.dataset.crumb === "back") {
+    crumbs.pop();
+    const prev = crumbs[crumbs.length - 1];
+    if (!prev) {
+      layoutName = "layered";
+      $("f-layout").value = "layered";
+      egoRoot = null;
+      renderCrumbs();
+      showView({ animate: true });
+      return;
+    }
+    egoRoot = prev.id;
+    renderCrumbs();
+    showView({ animate: true });
+    return;
+  }
+  const idx = Number(btn.dataset.crumb);
+  crumbs = crumbs.slice(0, idx + 1);
+  egoRoot = crumbs[idx].id;
+  renderCrumbs();
+  showView({ animate: true });
+});
 $("relayout").addEventListener("click", () => {
-  if (cy) runLayout(currentElements());
+  if (cy) showView({ animate: true });
 });
 $("chart").addEventListener("mousemove", candleTip);
 $("chart").addEventListener("mouseleave", () => { const t = $("tip"); if (t) t.remove(); });
@@ -694,6 +1292,34 @@ $("add-form").addEventListener("submit", async (ev) => {
     $("f-target").value = host;
     forceLayout = true;
     await refresh();
+  } catch (err) {
+    showErr(err);
+  }
+});
+
+$("target-list").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-act]");
+  if (!btn) return;
+  const host = btn.dataset.host;
+  const act = btn.dataset.act;
+  const row = targetRows.find((t) => t.host === host);
+  try {
+    if (act === "edit" && row) {
+      openEdit(row);
+      return;
+    }
+    if (act === "delete" && row) {
+      openDelete(row);
+      return;
+    }
+    if (act === "scan") {
+      await api("/api/targets/" + encodeURIComponent(host) + "/scan", { method: "POST" });
+    } else if (act === "pause") {
+      await api("/api/targets/" + encodeURIComponent(host) + "/pause", { method: "POST" });
+    } else if (act === "resume") {
+      await api("/api/targets/" + encodeURIComponent(host) + "/resume", { method: "POST" });
+    }
+    await loadTargets();
   } catch (err) {
     showErr(err);
   }

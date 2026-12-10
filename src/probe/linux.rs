@@ -114,6 +114,22 @@ impl Drop for ProberGuard {
 
 impl RealProber {
     pub async fn trace(&self, job: &super::TraceJob) -> Result<Vec<RawTrace>, ProbeError> {
+        self.trace_with(job, |_trace: &RawTrace| {}).await
+    }
+
+    /// Like [`trace`](Self::trace), but calls `on_hop` after every TTL with the
+    /// hops collected so far. The scheduler ingests that prefix so the
+    /// dashboard can draw the path before the round finishes. Flows still run
+    /// concurrently; each callback is one flow's own prefix.
+    pub async fn trace_with<F>(
+        &self,
+        job: &super::TraceJob,
+        on_hop: F,
+    ) -> Result<Vec<RawTrace>, ProbeError>
+    where
+        F: Fn(&RawTrace) + Send + Sync + 'static,
+    {
+        let on_hop = Arc::new(on_hop);
         let src = local_addr_for(job.dst)?;
         let mut joins = tokio::task::JoinSet::new();
         let flows = job.flows.max(1);
@@ -122,7 +138,12 @@ impl RealProber {
                 super::flow_ports(job.proto, index, job.udp_port, job.tcp_port);
             let prober = self.clone();
             let job = job.clone();
-            joins.spawn(async move { prober.trace_flow(&job, src, src_port, dst_port).await });
+            let on_hop = Arc::clone(&on_hop);
+            joins.spawn(async move {
+                prober
+                    .trace_flow(&job, src, src_port, dst_port, on_hop)
+                    .await
+            });
         }
         let mut traces = Vec::with_capacity(usize::from(flows));
         while let Some(joined) = joins.join_next().await {
@@ -141,12 +162,14 @@ impl RealProber {
         src: IpAddr,
         src_port: u16,
         dst_port: u16,
+        on_hop: Arc<dyn Fn(&RawTrace) + Send + Sync>,
     ) -> Result<RawTrace, ProbeError> {
         let mut hops = Vec::new();
         let mut reached = false;
         let mut consecutive_timeouts: u8 = 0;
         let mut saw_reply = false;
         let max_ttl = job.max_ttl.max(1);
+        let probed_at_ms = now_ms();
         for ttl in 1..=max_ttl {
             let nonce = self.alloc_nonce();
             let spec = ProbeSpec {
@@ -175,6 +198,7 @@ impl RealProber {
             let started = Instant::now();
             let reply = tokio::time::timeout(job.timeout, reply_rx).await;
             let _ = self.tx.send(Cmd::Unregister(encoded.key));
+            let mut stop = false;
             match reply {
                 Ok(Ok(hop)) => {
                     let rtt_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -188,7 +212,7 @@ impl RealProber {
                     saw_reply = true;
                     if hop.reached || hop.from == job.dst {
                         reached = true;
-                        break;
+                        stop = true;
                     }
                 }
                 _ => {
@@ -204,22 +228,30 @@ impl RealProber {
                     // five if nothing has answered yet) is enough.
                     let limit = if saw_reply { 3 } else { 5 };
                     if consecutive_timeouts >= limit {
-                        break;
+                        stop = true;
                     }
                 }
             }
+            on_hop(&partial_trace(
+                job,
+                src_port,
+                dst_port,
+                &hops,
+                reached,
+                probed_at_ms,
+            ));
+            if stop {
+                break;
+            }
         }
-        Ok(RawTrace {
-            target_host: job.target_host.clone(),
-            target_id: job.target_id,
-            dst: job.dst,
-            proto: job.proto,
-            flow_src_port: src_port,
-            flow_dst_port: dst_port,
-            hops,
+        Ok(partial_trace(
+            job,
+            src_port,
+            dst_port,
+            &hops,
             reached,
-            probed_at_ms: now_ms(),
-        })
+            probed_at_ms,
+        ))
     }
 
     fn alloc_nonce(&self) -> u16 {
@@ -230,6 +262,27 @@ impl RealProber {
                 return n;
             }
         }
+    }
+}
+
+fn partial_trace(
+    job: &super::TraceJob,
+    src_port: u16,
+    dst_port: u16,
+    hops: &[RawHop],
+    reached: bool,
+    probed_at_ms: i64,
+) -> RawTrace {
+    RawTrace {
+        target_host: job.target_host.clone(),
+        target_id: job.target_id,
+        dst: job.dst,
+        proto: job.proto,
+        flow_src_port: src_port,
+        flow_dst_port: dst_port,
+        hops: hops.to_vec(),
+        reached,
+        probed_at_ms,
     }
 }
 

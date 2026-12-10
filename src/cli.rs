@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use crate::config::Config;
 use crate::enrich::{self, NullEnricher};
 use crate::error::{Error, Result};
-use crate::events::{EventBus, LogSubscriber};
+use crate::events::{EventBus, LiveHub, LogSubscriber, PathEvent};
 use crate::model::{now_ms, validate_host, RawTrace};
 use crate::probe::mock::{self, MockProber};
 use crate::probe::{resolve_host, spawn as spawn_prober, TraceJob};
@@ -67,7 +67,7 @@ enum Cmd {
         #[arg(long)]
         flows: Option<u16>,
     },
-    /// Add, disable, or list monitoring targets.
+    /// Add, edit, pause, or remove monitoring targets.
     Target {
         #[command(subcommand)]
         action: TargetCmd,
@@ -76,15 +76,53 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TargetCmd {
-    /// Start monitoring a host. The daemon notices on its next tick.
+    /// Start monitoring a host. A running daemon probes it within a second.
     Add {
         host: String,
         /// Seconds between probes.
         #[arg(long, default_value_t = 120)]
         interval: u64,
     },
-    /// Stop probing a host. History stays in the graph.
-    Remove { host: String },
+    /// Change interval, protocols, address family, flows, TTL, or timeout.
+    /// Empty `--protocols` or `--ip` clears that override (inherit the daemon config).
+    Edit {
+        host: String,
+        /// Seconds between probes.
+        #[arg(long)]
+        interval: Option<u64>,
+        /// Comma-separated `udp,icmp,tcp`, or empty to inherit.
+        #[arg(long)]
+        protocols: Option<String>,
+        /// `4`, `6`, or `4,6`. Empty inherits.
+        #[arg(long)]
+        ip: Option<String>,
+        /// Distinct flow ids per address and protocol.
+        #[arg(long)]
+        flows: Option<u16>,
+        #[arg(long)]
+        max_ttl: Option<u8>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Stop the schedule until `resume`. One `scan` still runs.
+    Pause { host: String },
+    /// Resume the interval schedule.
+    Resume { host: String },
+    /// Run one round as soon as the daemon notices, even if the target is paused.
+    Scan { host: String },
+    /// Stop probing a host. Pass `--keep` to leave its paths, or `--purge --yes` to delete them.
+    Remove {
+        host: String,
+        /// Leave paths in the graph.
+        #[arg(long)]
+        keep: bool,
+        /// Delete paths that only this target used. Shared hops stay.
+        #[arg(long)]
+        purge: bool,
+        /// Required with `--purge`.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show configured targets.
     List,
 }
@@ -127,7 +165,17 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Daemon => {
             let store = open_store(&cfg)?;
             import_targets(&store, &cfg)?;
-            let guard = spawn_prober(&cfg.probe.protocols, &cfg.probe.ip_versions, cfg.probe.pps)?;
+            // Open every protocol and family so a later edit can use them
+            // without restarting. A family the host does not have is skipped.
+            let guard = spawn_prober(
+                &[
+                    crate::model::Protocol::Udp,
+                    crate::model::Protocol::Icmp,
+                    crate::model::Protocol::Tcp,
+                ],
+                &[4, 6],
+                cfg.probe.pps,
+            )?;
             // `guard` must stay alive: dropping it aborts the socket task.
             // The scheduler only needs a clone of the command channel.
             let prober = guard.prober.clone();
@@ -189,27 +237,172 @@ fn import_targets(store: &SqliteStore, cfg: &Config) -> Result<()> {
 
 fn target_cmd(cfg: &Config, action: TargetCmd) -> Result<()> {
     let store = open_store(cfg)?;
+    let watch = format!("Watch the dashboard at http://{}.", cfg.server.listen);
     match action {
         TargetCmd::Add { host, interval } => {
-            let host = validate_host(&host).map_err(Error::Config)?;
+            let host = validate_host(&host).map_err(Error::Config)?.to_string();
             if !(5..=86_400).contains(&interval) {
                 return Err(Error::Config(
                     "interval must be between 5 and 86400 seconds".into(),
                 ));
             }
-            let target = store.upsert_target(host, interval as i64, true)?;
+            let target = store.add_target(&host, interval as i64)?;
+            note(
+                &store,
+                &PathEvent::ProbeRequested {
+                    ts_ms: now_ms(),
+                    target: host.clone(),
+                    summary: format!("queued a probe of {host}"),
+                },
+            )?;
             println!(
                 "monitoring {} every {}s (id {})",
                 target.host, target.interval_secs, target.id
             );
+            println!("A running daemon probes it within a second.");
+            println!("{watch}");
         }
-        TargetCmd::Remove { host } => {
-            let host = validate_host(&host).map_err(Error::Config)?;
-            if store.set_enabled(host, false)? {
-                println!("disabled {host} (history kept)");
-            } else {
-                println!("no target named {host}");
+        TargetCmd::Edit {
+            host,
+            interval,
+            protocols,
+            ip,
+            flows,
+            max_ttl,
+            timeout_ms,
+        } => {
+            let host = validate_host(&host).map_err(Error::Config)?.to_string();
+            let update = crate::store::TargetUpdate {
+                interval_secs: interval.map(|v| v as i64),
+                protocols,
+                ip_versions: ip,
+                flows: flows.map(|v| Some(i64::from(v))),
+                max_ttl: max_ttl.map(|v| Some(i64::from(v))),
+                timeout_ms: timeout_ms.map(|v| Some(v as i64)),
+            };
+            if update.is_empty() {
+                return Err(Error::Config(
+                    "pass at least one of --interval, --protocols, --ip, --flows, --max-ttl, --timeout-ms"
+                        .into(),
+                ));
             }
+            let update = update.normalized().map_err(Error::Config)?;
+            let Some(target) = store.update_target(&host, &update)? else {
+                println!("no target named {host}");
+                return Ok(());
+            };
+            let summary =
+                format!(
+                "updated {host}: every {}s, protocols {}, ip {}, flows {}, ttl {}, timeout {}ms",
+                target.interval_secs,
+                target.protocols.as_deref().unwrap_or("default"),
+                target.ip_versions.as_deref().unwrap_or("default"),
+                target.flows.map(|n| n.to_string()).unwrap_or_else(|| "default".into()),
+                target.max_ttl.map(|n| n.to_string()).unwrap_or_else(|| "default".into()),
+                target.timeout_ms.map(|n| n.to_string()).unwrap_or_else(|| "default".into()),
+            );
+            note(
+                &store,
+                &PathEvent::TargetUpdated {
+                    ts_ms: now_ms(),
+                    target: host,
+                    summary: summary.clone(),
+                },
+            )?;
+            println!("{summary}");
+            println!("The running daemon uses this on the next round. {watch}");
+        }
+        TargetCmd::Pause { host } => {
+            let host = validate_host(&host).map_err(Error::Config)?.to_string();
+            if !store.set_paused(&host, true)? {
+                println!("no target named {host}");
+                return Ok(());
+            }
+            note(
+                &store,
+                &PathEvent::TargetPaused {
+                    ts_ms: now_ms(),
+                    target: host.clone(),
+                    summary: format!("paused {host}"),
+                },
+            )?;
+            println!("paused {host}. `target scan` still runs one round.");
+        }
+        TargetCmd::Resume { host } => {
+            let host = validate_host(&host).map_err(Error::Config)?.to_string();
+            if !store.set_paused(&host, false)? {
+                println!("no target named {host}");
+                return Ok(());
+            }
+            note(
+                &store,
+                &PathEvent::TargetResumed {
+                    ts_ms: now_ms(),
+                    target: host.clone(),
+                    summary: format!("resumed {host}"),
+                },
+            )?;
+            println!("resumed {host}");
+        }
+        TargetCmd::Scan { host } => {
+            let host = validate_host(&host).map_err(Error::Config)?.to_string();
+            if !store.request_probe(&host)? {
+                println!("no target named {host}");
+                return Ok(());
+            }
+            note(
+                &store,
+                &PathEvent::ProbeRequested {
+                    ts_ms: now_ms(),
+                    target: host.clone(),
+                    summary: format!("scan now {host}"),
+                },
+            )?;
+            println!("queued a round for {host}. A running daemon starts it within a second.");
+            println!("{watch}");
+        }
+        TargetCmd::Remove {
+            host,
+            keep,
+            purge,
+            yes,
+        } => {
+            let host = validate_host(&host).map_err(Error::Config)?.to_string();
+            if keep == purge {
+                return Err(Error::Config(
+                    "choose one of --keep (leave the paths) or --purge (delete them)".into(),
+                ));
+            }
+            if purge && !yes {
+                return Err(Error::Config(
+                    "refusing to purge without --yes. This deletes paths only this host used."
+                        .into(),
+                ));
+            }
+            let removed = if purge {
+                store.purge_target(&host)?
+            } else {
+                store.archive_target(&host)?
+            };
+            if !removed {
+                println!("no target named {host}");
+                return Ok(());
+            }
+            let summary = if purge {
+                format!("removed {host} and deleted paths that only it used")
+            } else {
+                format!("stopped probing {host}. History stays in the graph")
+            };
+            note(
+                &store,
+                &PathEvent::TargetRemoved {
+                    ts_ms: now_ms(),
+                    target: host,
+                    purged: purge,
+                    summary: summary.clone(),
+                },
+            )?;
+            println!("{summary}");
         }
         TargetCmd::List => {
             let targets = store.list_targets()?;
@@ -217,20 +410,35 @@ fn target_cmd(cfg: &Config, action: TargetCmd) -> Result<()> {
                 println!("no targets. add one with: pathweb target add example.com");
             }
             for target in targets {
-                let state = if target.enabled { "on" } else { "off" };
-                let last = target
-                    .last_probe_at_ms
-                    .map(|ms| ms.to_string())
-                    .unwrap_or_else(|| "never".into());
+                let state = if target.archived {
+                    "archived"
+                } else if target.status == "probing" {
+                    "probing"
+                } else if target.paused {
+                    "paused"
+                } else if !target.enabled {
+                    "off"
+                } else {
+                    "idle"
+                };
                 println!(
-                    "{id:>4}  {state:<3}  every {interval:>5}s  last {last}  {host}",
+                    "{id:>4}  {state:<9}  every {interval:>5}s  paths {paths:<4}  {host}",
                     id = target.id,
                     interval = target.interval_secs,
+                    paths = target.path_count,
                     host = target.host
                 );
+                if let Some(err) = &target.last_error {
+                    println!("        error: {err}");
+                }
             }
         }
     }
+    Ok(())
+}
+
+fn note(store: &SqliteStore, event: &PathEvent) -> Result<()> {
+    store.record_event(event)?;
     Ok(())
 }
 
@@ -300,6 +508,9 @@ async fn run_service(cfg: Config, store: Arc<SqliteStore>, mode: Option<Mode>) -
         .parse()
         .map_err(|err| Error::Config(format!("listen address {}: {err}", cfg.server.listen)))?;
     let demo = matches!(mode, Some(Mode::Mock(_)));
+    let bus = EventBus::new();
+    bus.subscribe(Arc::new(LogSubscriber));
+    let hub = LiveHub::new(bus, store.max_event_id()?);
     let state = AppState {
         store: Arc::clone(&store),
         stale_after_ms: (cfg.probe.stale_after_secs as i64).saturating_mul(1000),
@@ -307,6 +518,7 @@ async fn run_service(cfg: Config, store: Arc<SqliteStore>, mode: Option<Mode>) -
             .saturating_mul(1000)
             .max(1000),
         demo,
+        hub: hub.clone(),
     };
     let app = web::router(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -324,8 +536,6 @@ async fn run_service(cfg: Config, store: Arc<SqliteStore>, mode: Option<Mode>) -
     });
 
     let scheduler = if let Some(mode) = mode {
-        let bus = EventBus::new();
-        bus.subscribe(Arc::new(LogSubscriber));
         let enricher: Arc<dyn crate::enrich::Enricher> = if demo {
             Arc::new(NullEnricher)
         } else {
@@ -333,8 +543,8 @@ async fn run_service(cfg: Config, store: Arc<SqliteStore>, mode: Option<Mode>) -
             Arc::from(enrich::from_config(cfg.enrich.reverse_dns, path))
         };
         Some(Scheduler::new(
-            store,
-            bus,
+            Arc::clone(&store),
+            hub.clone(),
             cfg.probe.clone(),
             mode,
             enricher,
@@ -344,6 +554,33 @@ async fn run_service(cfg: Config, store: Arc<SqliteStore>, mode: Option<Mode>) -
     };
 
     let mut shutdown_for_sched = shutdown_rx.clone();
+    let drain_store = Arc::clone(&store);
+    let drain_hub = hub.clone();
+    let mut drain_shutdown = shutdown_rx.clone();
+    let probing = scheduler.is_some();
+    let drain_task = tokio::spawn(async move {
+        // `serve` has no scheduler. This publishes rows the CLI wrote.
+        // The scheduler does the same sync when it is running.
+        if probing {
+            return;
+        }
+        loop {
+            if *drain_shutdown.borrow() {
+                break;
+            }
+            if let Err(err) = drain_hub.sync(&drain_store) {
+                tracing::debug!(%err, "could not publish stored events");
+            }
+            tokio::select! {
+                changed = drain_shutdown.changed() => {
+                    if changed.is_err() || *drain_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        }
+    });
     let sched_task = tokio::spawn(async move {
         if let Some(scheduler) = scheduler {
             scheduler.run(shutdown_for_sched).await;
@@ -360,6 +597,7 @@ async fn run_service(cfg: Config, store: Arc<SqliteStore>, mode: Option<Mode>) -
         result = server => {
             let _ = shutdown_tx.send(true);
             let _ = sched_task.await;
+            let _ = drain_task.await;
             result?;
         }
         _ = shutdown_tx.closed() => {}

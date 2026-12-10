@@ -29,6 +29,7 @@ pub mod enrich;
 pub mod error;
 pub mod events;
 pub mod graph;
+pub mod layout;
 pub mod model;
 pub mod probe;
 pub mod sched;

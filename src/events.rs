@@ -250,10 +250,15 @@ impl EventBus {
 /// Remembers which event-table ids have already been pushed to [`EventBus`],
 /// so a row written by the CLI is announced once and a row this process just
 /// wrote is not announced twice.
+///
+/// [`LiveHub::sync`] is the only publisher. It walks the `events` table in id
+/// order under one lock, which is what keeps a hop line from leaping ahead of
+/// the edge that was inserted a moment earlier.
 #[derive(Clone)]
 pub struct LiveHub {
     bus: EventBus,
     cursor: Arc<Mutex<i64>>,
+    gate: Arc<Mutex<()>>,
 }
 
 impl LiveHub {
@@ -261,6 +266,7 @@ impl LiveHub {
         Self {
             bus,
             cursor: Arc::new(Mutex::new(cursor)),
+            gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -268,25 +274,31 @@ impl LiveHub {
         self.bus.clone()
     }
 
-    pub fn announce(&self, id: i64, event: &PathEvent) {
-        {
-            let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
-            if id > *cursor {
-                *cursor = id;
-            }
-        }
-        self.bus.publish(event);
-    }
-
     pub fn cursor(&self) -> i64 {
         *self.cursor.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn advance(&self, id: i64) {
-        let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
-        if id > *cursor {
-            *cursor = id;
+    /// Publish every stored event newer than the cursor, in id order.
+    /// A second caller waits, then finds nothing left to send.
+    pub fn sync(&self, store: &crate::store::SqliteStore) -> crate::error::Result<()> {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let rows = store.events_after(self.cursor())?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, event) in rows {
+                {
+                    let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+                    if id <= *cursor {
+                        continue;
+                    }
+                    *cursor = id;
+                }
+                self.bus.publish(&event);
+            }
         }
+        Ok(())
     }
 }
 
@@ -348,5 +360,34 @@ mod tests {
             .kind(),
             "probe_completed"
         );
+    }
+
+    #[test]
+    fn hop_lines_stay_off_the_info_log() {
+        let hop = PathEvent::HopObserved {
+            ts_ms: 1,
+            target: "example.com".into(),
+            dst: "192.0.2.1".into(),
+            protocol: "udp".into(),
+            flow: "udp:50000:33434".into(),
+            ttl: 1,
+            hop: "*".into(),
+            rtt_us: None,
+            timeout: true,
+            node_id: None,
+            edge_id: None,
+            fresh: true,
+            summary: "example.com udp ttl 1 *".into(),
+        };
+        assert!(!hop.log_at_info());
+        let started = PathEvent::ProbeStarted {
+            ts_ms: 1,
+            target: "example.com".into(),
+            dst: String::new(),
+            protocol: "udp".into(),
+            flows: 2,
+            summary: "round started example.com".into(),
+        };
+        assert!(started.log_at_info());
     }
 }

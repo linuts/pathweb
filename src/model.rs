@@ -180,6 +180,43 @@ pub fn format_versions(list: &[u8]) -> String {
         .join(",")
 }
 
+/// `""`, `default`, and `inherit` clear a per-target override so the daemon
+/// config applies again. Anything else must be a comma-separated protocol list.
+pub fn normalize_protocols(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("inherit")
+    {
+        return Ok(String::new());
+    }
+    let list = parse_protocols(trimmed)
+        .ok_or_else(|| format!("protocols must be a list of udp, icmp, and tcp (got {raw})"))?;
+    Ok(format_protocols(&list))
+}
+
+/// Same inherit rules as [`normalize_protocols`]. `4`, `6`, `v4`, `ipv6` are accepted.
+pub fn normalize_versions(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("inherit")
+    {
+        return Ok(String::new());
+    }
+    let list = parse_versions(trimmed)
+        .ok_or_else(|| format!("ip versions must be 4, 6, or both (got {raw})"))?;
+    Ok(format_versions(&list))
+}
+
+pub fn check_range(name: &str, value: i64, lo: i64, hi: i64) -> std::result::Result<i64, String> {
+    if (lo..=hi).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!("{name} must be between {lo} and {hi}"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GraphQuery {
     pub target_host: Option<String>,
@@ -207,6 +244,9 @@ pub struct GraphNode {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub min_ttl: u8,
+    /// Longest-path column. Not the minimum TTL: a router seen at hop 2 and
+    /// hop 9 is placed at 9 so the long path does not draw backwards.
+    pub rank: u32,
     pub targets: Vec<String>,
     pub avg_rtt_us: Option<f64>,
     pub loss_pct: Option<f64>,
@@ -228,12 +268,40 @@ pub struct GraphEdge {
     pub stale: bool,
     pub targets: Vec<String>,
     pub ip_versions: Vec<u8>,
+    /// Removed from the ranking because it closed a cycle. Drawn apart from
+    /// the forward edges.
+    pub feedback: bool,
+}
+
+/// Two diamonds that share an anchor and an offset on different targets.
+/// This is a hint, not an observed hop. Silence does not confirm a router.
+#[derive(Clone, Debug, Serialize)]
+pub struct PossibleSame {
+    pub id: String,
+    pub source: i64,
+    pub target: i64,
+    pub anchor: String,
+    pub offset: u8,
+    pub source_host: String,
+    pub other_host: String,
+}
+
+/// The other side of a [`PossibleSame`] hint, for the hop detail panel.
+#[derive(Clone, Debug, Serialize)]
+pub struct PossibleNote {
+    pub node_id: i64,
+    pub target: String,
+    pub anchor: String,
+    pub offset: u8,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GraphDto {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// Faint "possibly the same" hints between unknown hops. Empty when the
+    /// window has no such pair.
+    pub possible_same: Vec<PossibleSame>,
     pub generated_at_ms: i64,
 }
 
@@ -287,6 +355,9 @@ pub struct NodeRecord {
     pub last_seen: i64,
     pub targets: Vec<String>,
     pub merged_into: Option<i64>,
+    /// Other targets' diamonds at the same anchor and offset. Empty for
+    /// responding hops: those are confirmed addresses and already merged.
+    pub possible_same: Vec<PossibleNote>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -336,7 +407,7 @@ pub fn validate_host(host: &str) -> std::result::Result<&str, String> {
     }
     if host
         .chars()
-        .any(|c| c.is_whitespace() || "/\\?#".contains(c))
+        .any(|c| c.is_whitespace() || "/\\?#|".contains(c))
     {
         return Err("host cannot contain whitespace or / \\ ? #".into());
     }

@@ -75,24 +75,36 @@ Non-Linux builds use `probe/unsupported.rs` and return an error from `spawn`. Do
 
 ## Storage migrations
 
-Add `sql/002_something.sql`. In `store::migrate`, run it when `user_version < 2` and then set `user_version = 2`. Do not edit `001_init.sql` after it has shipped; databases in the wild already applied it. Prefer additive changes. If you rename a node identity (`placeholder_key` or the `ip|` fingerprint prefix), old path fingerprints will look like route changes — call that out in `ARCHITECTURE.md` and, if you can, rewrite them in the migration.
+The next migration is `sql/003_something.sql`, applied when `user_version < 3`. `002_targets.sql` already shipped on this branch (per-target settings and `paths.in_progress`). Do not edit `001_init.sql` after it has shipped; databases in the wild already applied it. Prefer additive changes. If you rename a node identity (`placeholder_key` or the `ip|` fingerprint prefix), old path fingerprints will look like route changes — call that out in `ARCHITECTURE.md` and, if you can, rewrite them in the migration.
 
 `ingest` is one transaction. Keep it that way. A partial merge (edges moved, path hops not) corrupts the web in a way the UI cannot explain.
 
 ## Dashboard
 
-`web/index.html`, `web/style.css`, and `web/app.js` are the whole frontend. Cytoscape is vendored at `web/vendor/cytoscape.min.js`. Do not point the page at a CDN. After editing `web/`, rebuild; the files are embedded at compile time via `include_dir`.
+`web/index.html`, `web/style.css`, `web/app.js`, and `web/views.js` are the whole frontend. Libraries live in `web/vendor/` (Cytoscape, dagre, cytoscape-dagre, layout-base, cose-base, cytoscape-fcose). Do not point the page at a CDN. After editing `web/`, rebuild; the files are embedded at compile time via `include_dir`.
+
+Views are registered in `web/views.js` with `PathwebViews.register(name, { label, run(cy, ctx) })`. `run` returns a Cytoscape layout; `ctx.root` is the focus node for the ego view, `ctx.animate === false` skips the transition. Add the name to the view `<select>` in `index.html`. Do not special-case a new view inside `app.js` beyond the menu. Live hops must not call a full layout; `mergeGraph` only places the new node beside its parent. Filter changes fade elements. Path highlight uses the directed cone and ignores `possible` and `synthetic` edges.
+
+Layered ranks are `layout::assign_ranks`. Do not rank the layered view by `min_ttl`. Every non-feedback edge must satisfy `rank(dst) > rank(src)`. A test covers a 2-hop path and a 9-hop path to the same target, and the demo fabric. Feedback edges are the lightest edge of a cycle and are drawn dashed.
 
 Color is data, not decoration. Keep the viridis stops and the separate grey treatment for unknown hops. Do not encode loss or staleness only as a color: diamonds, dashes, and the legend exist so the picture still works in greyscale.
 
 The API the page uses:
 
 - `GET /api/health`
-- `GET|POST /api/targets`, `DELETE /api/targets/:host` (disable, not delete)
+- `GET /api/live` — server-sent events. One JSON `PathEvent` per message. A `{"kind":"resync"}` message means the client lagged and should reload the graph.
+- `GET|POST /api/targets`
+- `PATCH /api/targets/:host` — interval, protocols, ip_versions, flows, max_ttl, timeout_ms. An empty protocol or version string, or JSON `null` for a numeric override, inherits the daemon config.
+- `POST /api/targets/:host/pause`, `/resume`, `/scan`
+- `DELETE /api/targets/:host?purge=true|false` — `purge` is required. `false` archives and keeps paths. `true` deletes paths only this target used.
 - `GET /api/graph`
 - `GET /api/nodes/:id` and `GET /api/nodes/:id/latency`
 - `GET /api/edges/:id/latency`
 - `GET /api/events`
+
+The dashboard merges live hops into the existing layout. Do not relayout on every TTL; the view menu, Relayout, and filter changes are the full layouts, and they animate. A fresh node fades in beside its parent.
+
+Per-target settings are read at the start of each round (`sched::round_plan`). The daemon opens UDP, ICMP, and TCP for both address families so an edit does not need a restart. `pps` is still process-wide.
 
 If you add a field the page reads, add it in `web::tests` as well.
 
@@ -105,7 +117,7 @@ If you add a field the page reads, add it in `web::tests` as well.
 - Do not require root in tests or in `pathweb demo`.
 - Do not store differential link delay as if it were a measurement.
 - Do not key IP nodes by (target, ip). Sharing is the product.
-- A silent tail after the last reply is `ph|{router}|unreached|{gap}`, not `ph|{router}|{destination}|{ttl}`. Different targets that die behind the same router must share those diamonds. Keep at most `MAX_UNREACHED_TAIL` of them.
+- A placeholder key is `ph|{target host}|{last responder}|{offset}`. The same silence after the same router is one diamond for one target, including across that target's resolved addresses. A different target host gets its own diamond at the same anchor and offset; the graph may hint that they are possibly the same, and must not merge them. Keep at most `MAX_UNREACHED_TAIL` diamonds on a trailing silence. A later reply adds the address and leaves the diamond for traces that still time out.
 - Do not allocate a new placeholder per trace. The key is the contract.
 - Do not silently catch a raw-socket `EPERM` and keep "probing". The user needs the `setcap` hint.
 - Do not add a `LICENSE` file unless the copyright holder has chosen one. The README records that the choice is still open.
