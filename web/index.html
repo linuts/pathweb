@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pathweb</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="6" cy="16" r="3"></circle>
+        <circle cx="16" cy="8" r="2.4"></circle>
+        <circle cx="16" cy="24" r="2.4"></circle>
+        <circle cx="26" cy="10" r="2.2"></circle>
+        <circle cx="27" cy="22" r="2.2"></circle>
+        <path d="M8 15 L14 9 M8 17 L14 23 M18 9 L24 10 M18 23 L25 22" fill="none" stroke="currentColor" stroke-width="1.4"></path>
+      </svg>
+      <div>
+        <strong>pathweb</strong>
+        <span class="sub">multipath map</span>
+      </div>
+    </div>
+    <div class="filters">
+      <label>Target
+        <select id="f-target"><option value="">all targets</option></select>
+      </label>
+      <label>IP
+        <select id="f-ip">
+          <option value="">v4 + v6</option>
+          <option value="4">IPv4</option>
+          <option value="6">IPv6</option>
+        </select>
+      </label>
+      <label>Probe
+        <select id="f-proto">
+          <option value="">any</option>
+          <option value="udp">UDP</option>
+          <option value="icmp">ICMP</option>
+          <option value="tcp">TCP</option>
+        </select>
+      </label>
+      <label>Window
+        <select id="f-window">
+          <option value="3600000">1 hour</option>
+          <option value="21600000" selected>6 hours</option>
+          <option value="86400000">24 hours</option>
+          <option value="604800000">7 days</option>
+          <option value="all">all</option>
+        </select>
+      </label>
+      <label>Layout
+        <select id="f-layout">
+          <option value="cose" selected>force</option>
+          <option value="layered">by hop</option>
+        </select>
+      </label>
+      <button type="button" id="relayout" title="Run the layout again">Relayout</button>
+    </div>
+    <form id="add-form">
+      <input id="add-host" name="host" placeholder="add host" autocomplete="off" required>
+      <input id="add-interval" name="interval" type="number" min="5" max="86400" value="120" title="Seconds between probes" aria-label="Interval seconds">
+      <button type="submit">Add</button>
+    </form>
+  </header>
+  <div id="banner" hidden></div>
+  <main>
+    <div id="stage">
+      <div id="cy"></div>
+      <p id="empty" hidden>No paths in this window yet. Add a target and let the daemon probe, or run <code>pathweb demo</code>.</p>
+    </div>
+    <aside id="panel">
+      <div id="panel-empty">
+        <h2>Hop</h2>
+        <p>Click a node for its round-trip candles, or an edge for the same chart on the hop it lands on.</p>
+        <p class="note">Color is RTT from this host, not the delay of a single link. Unknown hops are diamonds. Edges that have gone quiet are dashed and faded, which is how a split shows up after the routes diverge.</p>
+      </div>
+      <div id="panel-body" hidden>
+        <div class="panel-head">
+          <h2 id="d-title">—</h2>
+          <p id="d-sub"></p>
+        </div>
+        <dl id="d-facts"></dl>
+        <div class="stat-row" id="d-stats"></div>
+        <div class="chart-wrap">
+          <div class="chart-head">
+            <span>Round trip</span>
+            <label>Bucket
+              <select id="f-bucket">
+                <option value="60">1 min</option>
+                <option value="300" selected>5 min</option>
+                <option value="900">15 min</option>
+                <option value="3600">1 hour</option>
+              </select>
+            </label>
+          </div>
+          <canvas id="chart" width="320" height="180"></canvas>
+          <p id="chart-caption" class="note"></p>
+        </div>
+      </div>
+    </aside>
+  </main>
+  <footer>
+    <div id="legend"></div>
+    <div id="events" aria-live="polite"></div>
+  </footer>
+  <script src="/assets/vendor/cytoscape.min.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

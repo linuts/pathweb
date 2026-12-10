@@ -1,0 +1,28 @@
+[package]
+name = "pathweb"
+version = "0.1.0"
+edition = "2021"
+description = "Continuous multipath traceroute mapper: one shared graph of every path to your targets."
+readme = "README.md"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+axum = "0.7"
+clap = { version = "4", features = ["derive"] }
+dns-lookup = "2"
+include_dir = "0.7"
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.4", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

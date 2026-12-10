@@ -1,0 +1,41 @@
+# Copy to pathweb.toml (that name is gitignored) or pass --config.
+# Targets listed here are upserted on startup. Targets you add with
+# `pathweb target add` stay in the database even if they are not in this file.
+
+[server]
+listen = "127.0.0.1:8080"
+database = "pathweb.db"
+
+[probe]
+# UDP keeps the port pair (and the IPv4 id) constant per flow, which is what
+# ECMP actually hashes. ICMP is available but some load balancers also hash
+# the ICMP sequence; prefer UDP when you care about path fidelity.
+protocols = ["udp", "icmp"]
+ip_versions = [4, 6]
+# Distinct flow ids per destination and protocol. Each id is held constant
+# while TTL increases, then changed to walk the next ECMP branch.
+flows = 8
+max_ttl = 32
+timeout_ms = 800
+# Shared cap on probe packets per second.
+pps = 32
+udp_port = 33434
+tcp_port = 443
+# Edges quieter than this are drawn faded, but they stay in the time window.
+stale_after_secs = 2700
+bucket_secs = 300
+spike_factor = 2.0
+spike_floor_ms = 20
+
+[enrich]
+reverse_dns = true
+# Optional offline prefix table. See examples/asn.tsv.
+# asn_tsv = "examples/asn.tsv"
+
+[[targets]]
+host = "google.com"
+interval_secs = 120
+
+[[targets]]
+host = "yahoo.com"
+interval_secs = 180
