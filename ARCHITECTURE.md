@@ -109,7 +109,7 @@ A placeholder is named by three things:
 
 The encoded key is `ph|{prev}|{next}|{ttl}`. The same silence on the same stretch of path reuses one row, including when the silence is shared by two targets.
 
-The destination address is always known — we sent the packets there — even when it never replies. Trailing stars are anchored to that address rather than to an open-ended "somewhere", and the destination is still a node (with losses, not a diamond). Diamonds are only for hops whose address we do not know.
+The destination address is always known — we sent the packets there — even when it never replies, so the target is still a node. It is not an anchor for the silent hops in front of it. A long run of timeouts after the last real reply is one shared black hole: pathweb keeps three diamonds, keyed by that router and the offset in the tail (`ph|{router}|unreached|{n}`), then one edge to each target that never answered. Keying the tail by the destination address turned every address of a name like google.com into its own chain of dots. A hole between two answering routers still uses both addresses plus the TTL. The prober also stops after three consecutive timeouts once something has answered (five if nothing has).
 
 ```mermaid
 flowchart LR

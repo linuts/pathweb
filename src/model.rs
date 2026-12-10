@@ -79,7 +79,9 @@ pub struct RawTrace {
     pub probed_at_ms: i64,
 }
 
-/// A monitoring target as stored.
+/// A monitoring target as stored. Probe fields that are `None` inherit the
+/// daemon's global config, so a running process picks up an edit on the next
+/// round without a restart.
 #[derive(Clone, Debug, Serialize)]
 pub struct Target {
     pub id: i64,
@@ -88,6 +90,94 @@ pub struct Target {
     pub enabled: bool,
     pub last_probe_at_ms: Option<i64>,
     pub created_at_ms: i64,
+    /// `idle` or `probing`.
+    pub status: String,
+    pub last_error: Option<String>,
+    pub paused: bool,
+    pub probe_requested: bool,
+    /// Hidden from the schedule. Paths remain until a purge.
+    pub archived: bool,
+    /// Comma-separated `udp,icmp,tcp`, or `None` to inherit.
+    pub protocols: Option<String>,
+    /// Comma-separated `4,6`, or `None` to inherit.
+    pub ip_versions: Option<String>,
+    pub flows: Option<i64>,
+    pub max_ttl: Option<i64>,
+    pub timeout_ms: Option<i64>,
+    pub path_count: i64,
+}
+
+impl Target {
+    pub fn protocol_list(&self) -> Option<Vec<Protocol>> {
+        self.protocols.as_deref().and_then(parse_protocols)
+    }
+
+    pub fn version_list(&self) -> Option<Vec<u8>> {
+        self.ip_versions.as_deref().and_then(parse_versions)
+    }
+
+    /// When the next round is due. `None` while a round is already running
+    /// or one has been requested.
+    pub fn next_probe_at_ms(&self, now: i64) -> Option<i64> {
+        if self.archived || self.status == "probing" || self.probe_requested {
+            return None;
+        }
+        if self.paused {
+            return None;
+        }
+        match self.last_probe_at_ms {
+            Some(last) => Some(last + self.interval_secs.saturating_mul(1000)),
+            None => Some(now),
+        }
+    }
+}
+
+pub fn parse_protocols(s: &str) -> Option<Vec<Protocol>> {
+    let mut out = Vec::new();
+    for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
+        if part.is_empty() {
+            continue;
+        }
+        out.push(Protocol::parse(part)?);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub fn parse_versions(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
+        match part {
+            "4" | "v4" | "ipv4" => out.push(4),
+            "6" | "v6" | "ipv6" => out.push(6),
+            "" => {}
+            _ => return None,
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub fn format_protocols(list: &[Protocol]) -> String {
+    list.iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn format_versions(list: &[u8]) -> String {
+    list.iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[derive(Clone, Debug)]

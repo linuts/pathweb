@@ -64,8 +64,8 @@
       <input id="add-interval" name="interval" type="number" min="5" max="86400" value="120" title="Seconds between probes" aria-label="Interval seconds">
       <button type="submit">Add</button>
     </form>
+    <div id="banner" hidden></div>
   </header>
-  <div id="banner" hidden></div>
   <main>
     <div id="stage">
       <div id="cy"></div>
@@ -104,7 +104,7 @@
   </main>
   <footer>
     <div id="legend"></div>
-    <div id="events" aria-live="polite"></div>
+    <div id="feed" aria-live="polite" aria-label="Activity"></div>
   </footer>
   <script src="/assets/vendor/cytoscape.min.js"></script>
   <script src="/assets/app.js"></script>

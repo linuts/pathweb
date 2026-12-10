@@ -53,6 +53,10 @@ The target menu, address family, and the add-host box filter and extend the same
 
 ![Filtered to google.com over IPv4, with a host ready to add](docs/screenshots/filters.png)
 
+A real capture (UDP/ICMP to google.com and wikipedia.org from this network). The shared gateway is one node, the silent hops just after it are shared diamonds, and the many google.com stars are the different addresses that name resolved to, fanned out vertically instead of stacked into a ribbon. The activity log under the legend is the full event text, not a single truncated line.
+
+![Real paths to google.com and wikipedia.org](docs/screenshots/real-wikipedia.png)
+
 ## Watch real paths
 
 ```bash
@@ -87,7 +91,8 @@ The UI is served by the binary itself (no Node build, no CDN). It binds to `127.
 - **Force** layout is the default. **By hop** places routers in columns by the smallest TTL where they were seen, which is easier to read on long paths.
 - Filters: target, IPv4/IPv6, UDP/ICMP/TCP, and a time window.
 - Node and edge color is round-trip time from this host, on a viridis-style scale (yellow is fast, purple is slow). The legend is in the footer. The scale is sequential and distinguishable without relying on red/green.
-- **Diamonds** with a dashed border are unknown hops (`*`). They are real graph nodes, but they are not routers we have an address for.
+- **Diamonds** with a dashed border are unknown hops (`*`). A run of them after the last reply is shared by every target that went silent behind the same router, instead of a private chain per destination. Only three of those diamonds are kept; the target itself is still a node at the end.
+- The graph fills the window. Hop columns wrap onto extra bands when a path is wider than the screen, and branches are spaced vertically so the picture is not a flat ribbon. Labels show for the host, the targets, and unknown hops; other labels appear on hover or when you zoom in.
 - **Dashed, faded edges** were inside the time window but have not been seen within `stale_after_secs` (default 45 minutes). That is how a split shows up after two targets stop sharing a next hop, or after a peer change.
 - Click a hop for its identity (address, PTR, ASN if enrichment knows) and a candlestick chart: wick is min–max, body is average to p90, and the grey marks underneath are loss in that bucket. Edge clicks use the round trip of the hop the edge lands on. Traceroute cannot honestly measure the delay of a single link; the chart does not pretend to.
 

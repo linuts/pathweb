@@ -117,6 +117,7 @@ impl Scheduler {
             detect_spikes: true,
             spike_factor: self.settings.spike_factor,
             spike_floor_us: self.settings.spike_floor_ms.saturating_mul(1000),
+            phase: crate::store::IngestPhase::Complete,
         };
         match &self.mode {
             Mode::Mock(prober) => {

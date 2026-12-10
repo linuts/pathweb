@@ -151,7 +151,8 @@ function style() {
         "background-color": "data(color)",
         label: "data(label)",
         color: "#e7edf5",
-        "font-size": 10,
+        "font-size": 13,
+        "text-opacity": 0,
         "text-outline-width": 2,
         "text-outline-color": "#10151c",
         "text-background-color": "#10151c",
@@ -162,8 +163,8 @@ function style() {
         "text-margin-y": 6,
         "text-max-width": 108,
         "text-wrap": "ellipsis",
-        width: 18,
-        height: 18,
+        width: 34,
+        height: 34,
         "border-width": 0,
       },
     },
@@ -171,8 +172,8 @@ function style() {
       selector: 'node[kind = "placeholder"]',
       style: {
         shape: "diamond",
-        width: 22,
-        height: 22,
+        width: 28,
+        height: 28,
         "background-color": UNKNOWN,
         "border-width": 2,
         "border-style": "dashed",
@@ -183,8 +184,8 @@ function style() {
       selector: 'node[kind = "local"]',
       style: {
         shape: "round-rectangle",
-        width: 26,
-        height: 26,
+        width: 40,
+        height: 40,
         "background-color": "#e2a23a",
       },
     },
@@ -192,20 +193,24 @@ function style() {
       selector: "node[?is_target]",
       style: {
         shape: "star",
-        width: 28,
-        height: 28,
+        width: 46,
+        height: 46,
         "border-width": 2,
         "border-color": "#e2a23a",
       },
     },
     {
+      selector: "node[?is_target], node[kind = 'local'], node[kind = 'placeholder'], node:selected, node.hover, node.labels-on",
+      style: { "text-opacity": 1 },
+    },
+    {
       selector: "node[?stale]",
-      style: { opacity: 0.45 },
+      style: { opacity: 0.55 },
     },
     {
       selector: "edge",
       style: {
-        width: 2,
+        width: 3,
         "line-color": "data(color)",
         "target-arrow-color": "data(color)",
         "target-arrow-shape": "triangle",
@@ -236,68 +241,91 @@ function style() {
   ];
 }
 
-function layeredPositions(elements) {
-  // IPv4 sits above the local host and IPv6 below it, so the two fabrics
-  // do not stack on the same dots. Within a TTL column, nodes are sorted
-  // by label so the picture does not jump between reloads.
-  const groups = new Map();
-  for (const el of elements) {
-    if (el.group !== "nodes") continue;
-    const key = `${el.data.min_ttl || 0}|${el.data.family || "shared"}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(el);
+function viewportSize() {
+  const el = $("cy");
+  return {
+    w: Math.max(el.clientWidth || 0, 640),
+    h: Math.max(el.clientHeight || 0, 480),
+  };
+}
+
+// Columns are hop rank. Branches stack vertically. When the path is wider
+// than the screen, later hops wrap onto another band so the picture's
+// aspect ratio follows the viewport instead of becoming a thin ribbon.
+function placeForViewport(elements, wrap) {
+  const { w: vw, h: vh } = viewportSize();
+  const nodes = elements.filter((el) => el.group === "nodes");
+  const byRank = new Map();
+  let maxRank = 0;
+  for (const n of nodes) {
+    const rank = n.data.min_ttl || 0;
+    maxRank = Math.max(maxRank, rank);
+    if (!byRank.has(rank)) byRank.set(rank, []);
+    byRank.get(rank).push(n);
   }
-  const band = { 4: -230, 6: 230, local: 0, shared: 0 };
+  let maxLane = 1;
+  for (const list of byRank.values()) {
+    list.sort((a, b) => {
+      const fa = String(a.data.family || "");
+      const fb = String(b.data.family || "");
+      if (fa !== fb) return fa < fb ? -1 : 1;
+      return String(a.data.label).localeCompare(String(b.data.label));
+    });
+    maxLane = Math.max(maxLane, list.length);
+  }
+  const ranks = Math.max(maxRank + 1, 1);
+  const xStep = 150;
+  const yStep = Math.max(100, Math.min(170, (vh - 100) / maxLane));
+  const colsPerBand = wrap
+    ? Math.max(4, Math.min(ranks, Math.floor((vw - 80) / xStep)))
+    : ranks;
+  const bands = Math.ceil(ranks / colsPerBand);
+  const bandGap = maxLane * yStep + 80;
   const pos = {};
-  for (const [key, list] of groups) {
-    const [ttlRaw, family] = key.split("|");
-    const ttl = Number(ttlRaw);
-    list.sort((a, b) => String(a.data.label).localeCompare(String(b.data.label)));
-    const base = Object.prototype.hasOwnProperty.call(band, family) ? band[family] : 0;
+  for (const [rank, list] of byRank) {
+    const band = Math.floor(rank / colsPerBand);
+    const col = rank % colsPerBand;
+    const xIndex = band % 2 === 0 ? col : colsPerBand - 1 - col;
     list.forEach((el, i) => {
       pos[el.data.id] = {
-        x: ttl * 172,
-        y: base + (i - (list.length - 1) / 2) * 84,
+        x: xIndex * xStep,
+        y: band * bandGap + (i - (list.length - 1) / 2) * yStep,
       };
     });
   }
-  return pos;
+  return { pos, bands };
+}
+
+function syncLabels() {
+  if (!cy) return;
+  const on = cy.zoom() >= 0.85 || cy.nodes().length <= 40;
+  cy.nodes().toggleClass("labels-on", on);
 }
 
 function runLayout(elements) {
   if (!cy) return;
-  if (layoutName === "layered") {
-    const pos = layeredPositions(elements);
-    cy.layout({
-      name: "preset",
-      fit: true,
-      padding: 36,
-      positions: (node) => pos[node.id()] || { x: 0, y: 0 },
-    }).run();
-  } else {
-    // Start from hop columns so a long traceroute does not collapse into a
-    // blob, then let the force layout relax overlaps and fan out branches.
-    const pos = layeredPositions(elements);
-    cy.nodes().positions((node) => pos[node.id()] || { x: 0, y: 0 });
-    // Low starting temperature: the force step fans branches apart without
-    // contracting a 30-hop-wide path into one knot. Columns stay readable.
-    cy.layout({
-      name: "cose",
-      animate: false,
-      randomize: false,
-      padding: 48,
-      nodeRepulsion: () => 4500,
-      nodeOverlap: 20,
-      idealEdgeLength: () => 150,
-      edgeElasticity: () => 4,
-      gravity: 0.01,
-      numIter: 80,
-      initialTemp: 24,
-      coolingFactor: 0.75,
-      minTemp: 1,
-    }).run();
+  cy.resize();
+  const wrap = layoutName !== "layered";
+  const { pos } = placeForViewport(elements, wrap);
+  cy.layout({
+    name: "preset",
+    fit: false,
+    animate: false,
+    positions: (node) => pos[node.id()] || { x: 0, y: 0 },
+  }).run();
+  cy.fit(undefined, 48);
+  const local = cy.nodes("[kind = 'local']");
+  // A wide ECMP fan must not shrink the shared trunk to specks. Stay zoomed
+  // in on this host and let the rest be a pan away.
+  if (cy.zoom() < 0.8 && local.nonempty()) {
+    cy.zoom(0.8);
+    const rp = local.renderedPosition();
+    cy.panBy({
+      x: cy.width() * 0.18 - rp.x,
+      y: cy.height() * 0.5 - rp.y,
+    });
   }
-  cy.fit(undefined, 44);
+  syncLabels();
 }
 
 async function refresh() {
@@ -322,6 +350,13 @@ async function refresh() {
     globalThis.cy = cy;
     cy.on("tap", "node", (ev) => selectNode(ev.target.id()));
     cy.on("tap", "edge", (ev) => selectEdge(ev.target.data("edgeId"), ev.target.id()));
+    cy.on("mouseover", "node", (ev) => ev.target.addClass("hover"));
+    cy.on("mouseout", "node", (ev) => ev.target.removeClass("hover"));
+    cy.on("zoom", syncLabels);
+    window.addEventListener("resize", () => {
+      if (!cy) return;
+      runLayout(currentElements());
+    });
     runLayout(elements);
     forceLayout = false;
   } else if (forceLayout || idKey !== cy.scratch("idKey")) {
@@ -574,12 +609,23 @@ function buildLegend() {
 }
 
 async function refreshEvents() {
+  const feed = $("feed");
+  if (!feed) return;
   try {
-    const data = await api("/api/events?limit=6");
-    const lines = (data.events || []).map((e) => e.summary).filter(Boolean);
-    $("events").textContent = lines.length ? lines.join("  ·  ") : "No events yet.";
+    const data = await api("/api/events?limit=40");
+    const rows = data.events || [];
+    if (!rows.length) {
+      feed.innerHTML = '<div class="row">No activity yet. A probe round will list each hop here.</div>';
+      return;
+    }
+    feed.innerHTML = rows
+      .map((e) => {
+        const when = new Date(e.ts_ms).toLocaleTimeString();
+        return `<div class="row"><strong>${escapeText(when)}</strong> ${escapeText(e.summary || e.kind)}</div>`;
+      })
+      .join("");
   } catch (err) {
-    $("events").textContent = String(err.message || err);
+    feed.textContent = String(err.message || err);
   }
 }
 
@@ -593,7 +639,8 @@ async function boot() {
       banner.textContent = "Demo mode. These paths are simulated (documentation addresses), so the graph can be explored without CAP_NET_RAW. A live daemon replaces them with real probes.";
     }
   } catch (err) {
-    $("events").textContent = String(err.message || err);
+    const feed = $("feed");
+    if (feed) feed.textContent = String(err.message || err);
   }
   try {
     await loadTargets();
@@ -604,7 +651,7 @@ async function boot() {
     $("empty").textContent = String(err.message || err);
   }
   pollTimer = setInterval(() => {
-    refresh().catch((err) => { $("events").textContent = String(err.message || err); });
+    refresh().catch((err) => { const feed = $("feed"); if (feed) feed.textContent = String(err.message || err); });
     refreshEvents().catch(() => {});
   }, 5000);
 }
@@ -660,7 +707,8 @@ function currentElements() {
 }
 
 function showErr(err) {
-  $("events").textContent = String(err.message || err);
+  const feed = $("feed");
+  if (feed) feed.textContent = String(err.message || err);
 }
 
 boot();

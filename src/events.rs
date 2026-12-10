@@ -13,6 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 /// Something a notifier might care about. Payloads are serde-tagged so a
 /// future subscriber can forward the JSON unchanged.
@@ -68,6 +69,57 @@ pub enum PathEvent {
         error: String,
         summary: String,
     },
+    /// A round has started. The graph is about to grow hop by hop.
+    ProbeStarted {
+        ts_ms: i64,
+        target: String,
+        dst: String,
+        protocol: String,
+        flows: u16,
+        summary: String,
+    },
+    /// One TTL came back (or timed out) and has been written to the graph.
+    HopObserved {
+        ts_ms: i64,
+        target: String,
+        dst: String,
+        protocol: String,
+        flow: String,
+        ttl: u8,
+        hop: String,
+        rtt_us: Option<u64>,
+        timeout: bool,
+        node_id: Option<i64>,
+        edge_id: Option<i64>,
+        fresh: bool,
+        summary: String,
+    },
+    ProbeRequested {
+        ts_ms: i64,
+        target: String,
+        summary: String,
+    },
+    TargetPaused {
+        ts_ms: i64,
+        target: String,
+        summary: String,
+    },
+    TargetResumed {
+        ts_ms: i64,
+        target: String,
+        summary: String,
+    },
+    TargetUpdated {
+        ts_ms: i64,
+        target: String,
+        summary: String,
+    },
+    TargetRemoved {
+        ts_ms: i64,
+        target: String,
+        purged: bool,
+        summary: String,
+    },
 }
 
 impl PathEvent {
@@ -80,7 +132,23 @@ impl PathEvent {
             PathEvent::LatencySpike { .. } => "latency_spike",
             PathEvent::ProbeCompleted { .. } => "probe_completed",
             PathEvent::ProbeFailed { .. } => "probe_failed",
+            PathEvent::ProbeStarted { .. } => "probe_started",
+            PathEvent::HopObserved { .. } => "hop_observed",
+            PathEvent::ProbeRequested { .. } => "probe_requested",
+            PathEvent::TargetPaused { .. } => "target_paused",
+            PathEvent::TargetResumed { .. } => "target_resumed",
+            PathEvent::TargetUpdated { .. } => "target_updated",
+            PathEvent::TargetRemoved { .. } => "target_removed",
         }
+    }
+
+    /// Round-level lines belong on the terminal at info. Hop lines are for
+    /// the dashboard feed; logging every TTL at info hides the round.
+    pub fn log_at_info(&self) -> bool {
+        !matches!(
+            self,
+            PathEvent::HopObserved { .. } | PathEvent::NewEdge { .. }
+        )
     }
 
     pub fn summary(&self) -> &str {
@@ -91,7 +159,14 @@ impl PathEvent {
             | PathEvent::NewEdge { summary, .. }
             | PathEvent::LatencySpike { summary, .. }
             | PathEvent::ProbeCompleted { summary, .. }
-            | PathEvent::ProbeFailed { summary, .. } => summary,
+            | PathEvent::ProbeFailed { summary, .. }
+            | PathEvent::ProbeStarted { summary, .. }
+            | PathEvent::HopObserved { summary, .. }
+            | PathEvent::ProbeRequested { summary, .. }
+            | PathEvent::TargetPaused { summary, .. }
+            | PathEvent::TargetResumed { summary, .. }
+            | PathEvent::TargetUpdated { summary, .. }
+            | PathEvent::TargetRemoved { summary, .. } => summary,
         }
     }
 
@@ -103,7 +178,14 @@ impl PathEvent {
             | PathEvent::NewEdge { ts_ms, .. }
             | PathEvent::LatencySpike { ts_ms, .. }
             | PathEvent::ProbeCompleted { ts_ms, .. }
-            | PathEvent::ProbeFailed { ts_ms, .. } => *ts_ms,
+            | PathEvent::ProbeFailed { ts_ms, .. }
+            | PathEvent::ProbeStarted { ts_ms, .. }
+            | PathEvent::HopObserved { ts_ms, .. }
+            | PathEvent::ProbeRequested { ts_ms, .. }
+            | PathEvent::TargetPaused { ts_ms, .. }
+            | PathEvent::TargetResumed { ts_ms, .. }
+            | PathEvent::TargetUpdated { ts_ms, .. }
+            | PathEvent::TargetRemoved { ts_ms, .. } => *ts_ms,
         }
     }
 }
@@ -118,15 +200,27 @@ pub trait Subscriber: Send + Sync {
     fn on_event(&self, event: &PathEvent) -> std::result::Result<(), String>;
 }
 
-/// Fan-out list. Cloning the bus clones the `Arc`, not the subscriber list.
-#[derive(Clone, Default)]
+/// Fan-out list plus a broadcast channel for the dashboard SSE stream.
+/// Cloning the bus clones the `Arc`, not the subscriber list.
+#[derive(Clone)]
 pub struct EventBus {
     subs: Arc<Mutex<Vec<Arc<dyn Subscriber>>>>,
+    live: broadcast::Sender<PathEvent>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EventBus {
     pub fn new() -> Self {
-        Self::default()
+        let (live, _) = broadcast::channel(512);
+        Self {
+            subs: Arc::new(Mutex::new(Vec::new())),
+            live,
+        }
     }
 
     pub fn subscribe(&self, sub: Arc<dyn Subscriber>) {
@@ -136,12 +230,62 @@ impl EventBus {
             .push(sub);
     }
 
+    /// A receiver for one dashboard client. Lagged clients should resync
+    /// the graph; the channel does not block the prober.
+    pub fn subscribe_live(&self) -> broadcast::Receiver<PathEvent> {
+        self.live.subscribe()
+    }
+
     pub fn publish(&self, event: &PathEvent) {
+        let _ = self.live.send(event.clone());
         let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for sub in subs {
             if let Err(err) = sub.on_event(event) {
                 tracing::warn!(subscriber = sub.name(), %err, "event subscriber failed");
             }
+        }
+    }
+}
+
+/// Remembers which event-table ids have already been pushed to [`EventBus`],
+/// so a row written by the CLI is announced once and a row this process just
+/// wrote is not announced twice.
+#[derive(Clone)]
+pub struct LiveHub {
+    bus: EventBus,
+    cursor: Arc<Mutex<i64>>,
+}
+
+impl LiveHub {
+    pub fn new(bus: EventBus, cursor: i64) -> Self {
+        Self {
+            bus,
+            cursor: Arc::new(Mutex::new(cursor)),
+        }
+    }
+
+    pub fn bus(&self) -> EventBus {
+        self.bus.clone()
+    }
+
+    pub fn announce(&self, id: i64, event: &PathEvent) {
+        {
+            let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            if id > *cursor {
+                *cursor = id;
+            }
+        }
+        self.bus.publish(event);
+    }
+
+    pub fn cursor(&self) -> i64 {
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn advance(&self, id: i64) {
+        let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        if id > *cursor {
+            *cursor = id;
         }
     }
 }
@@ -156,7 +300,11 @@ impl Subscriber for LogSubscriber {
     }
 
     fn on_event(&self, event: &PathEvent) -> std::result::Result<(), String> {
-        tracing::info!(kind = event.kind(), summary = event.summary(), "path event");
+        if event.log_at_info() {
+            tracing::info!("{}", event.summary());
+        } else {
+            tracing::debug!("{}", event.summary());
+        }
         Ok(())
     }
 }

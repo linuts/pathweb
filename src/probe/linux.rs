@@ -144,6 +144,8 @@ impl RealProber {
     ) -> Result<RawTrace, ProbeError> {
         let mut hops = Vec::new();
         let mut reached = false;
+        let mut consecutive_timeouts: u8 = 0;
+        let mut saw_reply = false;
         let max_ttl = job.max_ttl.max(1);
         for ttl in 1..=max_ttl {
             let nonce = self.alloc_nonce();
@@ -182,17 +184,29 @@ impl RealProber {
                         rtt_us: Some(rtt_us),
                         responded: true,
                     });
+                    consecutive_timeouts = 0;
+                    saw_reply = true;
                     if hop.reached || hop.from == job.dst {
                         reached = true;
                         break;
                     }
                 }
-                _ => hops.push(RawHop {
-                    ttl,
-                    addr: None,
-                    rtt_us: None,
-                    responded: false,
-                }),
+                _ => {
+                    hops.push(RawHop {
+                        ttl,
+                        addr: None,
+                        rtt_us: None,
+                        responded: false,
+                    });
+                    consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                    // A host that has gone silent does not get a private star
+                    // for every remaining TTL. Three misses after a reply (or
+                    // five if nothing has answered yet) is enough.
+                    let limit = if saw_reply { 3 } else { 5 };
+                    if consecutive_timeouts >= limit {
+                        break;
+                    }
+                }
             }
         }
         Ok(RawTrace {

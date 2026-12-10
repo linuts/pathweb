@@ -39,6 +39,13 @@ pub enum Anchor {
     /// The machine running pathweb. There is no probe address for "here".
     Local,
     Ip(IpAddr),
+    /// A hop list that is still growing. The next router is not known yet,
+    /// so the placeholder must not pretend the destination is the neighbor.
+    Pending,
+    /// The trace went silent and the destination never answered. The key
+    /// must not include that destination address: every target that dies
+    /// after the same router is the same unknown hop, not a private chain.
+    Unreached,
 }
 
 impl Anchor {
@@ -46,6 +53,8 @@ impl Anchor {
         match self {
             Anchor::Local => "local".to_string(),
             Anchor::Ip(ip) => ip.to_string(),
+            Anchor::Pending => "pending".to_string(),
+            Anchor::Unreached => "unreached".to_string(),
         }
     }
 }
@@ -104,29 +113,61 @@ pub struct PlannedTrace {
 /// Hops are ordered by TTL. If `dst` never appears as an address, it is
 /// appended so the path still ends on a real node (with no RTT).
 pub fn plan_trace(hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
+    plan_inner(hops, dst, true)
+}
+
+/// Plan a trace that is still in progress. The destination is not appended,
+/// and a trailing silence is anchored to [`Anchor::Pending`] so we do not
+/// draw a fake edge to the target before the probe has got there.
+pub fn plan_trace_partial(hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
+    plan_inner(hops, dst, false)
+}
+
+fn plan_inner(hops: &[RawHop], dst: IpAddr, append_dest: bool) -> PlannedTrace {
     let dst = canon(dst);
-    let hops = normalize_hops(hops, dst);
-    let known: Vec<(u8, IpAddr)> = hops
+    // A host that stops answering must not become thirty private stars per
+    // destination. Keep a short tail; the rest is the same silence.
+    let hops = trim_unreached_tail(
+        &normalize_hops(hops, dst, append_dest),
+        dst,
+        MAX_UNREACHED_TAIL,
+    );
+    // Only hops that actually answered are anchors. An appended destination
+    // that never replied is a node, not a reason to fork the unknown tail.
+    let responders: Vec<(u8, IpAddr)> = hops
         .iter()
+        .filter(|h| h.responded)
         .filter_map(|h| h.addr.map(|a| (h.ttl, canon(a))))
         .collect();
 
     let planned = hops
         .iter()
         .map(|hop| match hop.addr {
-            Some(addr) => {
+            Some(addr) if hop.responded || canon(addr) == dst => {
                 let ip = canon(addr);
                 PlannedHop {
                     ttl: hop.ttl,
                     id: HopId::Ip(ip),
                     rtt_us: hop.rtt_us,
                     responded: hop.responded,
-                    resolves: Some(placeholder_key(hop.ttl, &known, dst)),
+                    resolves: Some(placeholder_for(hop.ttl, &responders, &hops)),
+                }
+            }
+            Some(addr) => {
+                // An address we learned but that did not answer this round
+                // (mock loss). It is still that router.
+                let ip = canon(addr);
+                PlannedHop {
+                    ttl: hop.ttl,
+                    id: HopId::Ip(ip),
+                    rtt_us: hop.rtt_us,
+                    responded: false,
+                    resolves: Some(placeholder_for(hop.ttl, &responders, &hops)),
                 }
             }
             None => PlannedHop {
                 ttl: hop.ttl,
-                id: HopId::Placeholder(placeholder_key(hop.ttl, &known, dst)),
+                id: HopId::Placeholder(placeholder_for(hop.ttl, &responders, &hops)),
                 rtt_us: None,
                 responded: false,
                 resolves: None,
@@ -135,6 +176,50 @@ pub fn plan_trace(hops: &[RawHop], dst: IpAddr) -> PlannedTrace {
         .collect();
 
     PlannedTrace { hops: planned }
+}
+
+/// How many silent hops to keep after the last reply. Past that, every
+/// extra TTL is the same black hole and only stretches the picture.
+pub const MAX_UNREACHED_TAIL: usize = 3;
+
+/// Drop a long run of timeouts after the last reply, but keep a single
+/// non-responding destination node on the end when the caller appended one.
+pub fn trim_unreached_tail(hops: &[RawHop], dst: IpAddr, max_tail: usize) -> Vec<RawHop> {
+    let dst = canon(dst);
+    let silent_dest = hops
+        .iter()
+        .find(|h| h.addr == Some(dst) && !h.responded)
+        .cloned();
+    let body: Vec<RawHop> = hops
+        .iter()
+        .filter(|h| h.addr != Some(dst) || h.responded)
+        .cloned()
+        .collect();
+    let last_reply = body.iter().rposition(|h| h.responded);
+    let mut trimmed = match last_reply {
+        None => body.into_iter().take(max_tail).collect::<Vec<_>>(),
+        Some(last) => {
+            let end = (last + 1 + max_tail).min(body.len());
+            body[..=last]
+                .iter()
+                .chain(body[last + 1..end].iter())
+                .cloned()
+                .collect()
+        }
+    };
+    if trimmed.iter().any(|h| h.addr == Some(dst)) {
+        return trimmed;
+    }
+    if let Some(_dest) = silent_dest {
+        let ttl = trimmed.last().map(|h| h.ttl.saturating_add(1)).unwrap_or(1);
+        trimmed.push(RawHop {
+            ttl,
+            addr: Some(dst),
+            rtt_us: None,
+            responded: false,
+        });
+    }
+    trimmed
 }
 
 /// Fingerprint of the path including the local host. Stored on the path row
@@ -148,7 +233,7 @@ pub fn fingerprint(planned: &PlannedTrace) -> String {
     parts.join(">")
 }
 
-fn normalize_hops(hops: &[RawHop], dst: IpAddr) -> Vec<RawHop> {
+fn normalize_hops(hops: &[RawHop], dst: IpAddr, append_dest: bool) -> Vec<RawHop> {
     let mut ordered: Vec<RawHop> = hops
         .iter()
         .map(|h| RawHop {
@@ -173,7 +258,7 @@ fn normalize_hops(hops: &[RawHop], dst: IpAddr) -> Vec<RawHop> {
         dedup.push(hop);
     }
     let seen_dst = dedup.iter().any(|h| h.addr == Some(dst));
-    if !seen_dst {
+    if append_dest && !seen_dst {
         let ttl = dedup.last().map(|h| h.ttl.saturating_add(1)).unwrap_or(1);
         dedup.push(RawHop {
             ttl,
@@ -188,19 +273,37 @@ fn normalize_hops(hops: &[RawHop], dst: IpAddr) -> Vec<RawHop> {
 /// Placeholder that represents TTL `ttl`, ignoring any known hop *at* that TTL
 /// (the comparisons are strict) so an IP hop and the silence it replaces share
 /// a key.
-fn placeholder_key(ttl: u8, known: &[(u8, IpAddr)], dst: IpAddr) -> PlaceholderKey {
-    let prev = known
+/// A silence between two answering routers keeps the TTL, so two holes in
+/// the same gap stay distinct. A silence after the last answer uses the
+/// offset in that tail and [`Anchor::Unreached`], which is the same for
+/// every destination that died behind the same router.
+fn placeholder_for(ttl: u8, responders: &[(u8, IpAddr)], hops: &[RawHop]) -> PlaceholderKey {
+    let prev_ttl = responders
         .iter()
         .rev()
         .find(|(t, _)| *t < ttl)
+        .map(|(t, _)| *t);
+    let prev = prev_ttl
+        .and_then(|t| responders.iter().find(|(rt, _)| *rt == t))
         .map(|(_, ip)| Anchor::Ip(*ip))
         .unwrap_or(Anchor::Local);
-    let next = known
+    if let Some((_, ip)) = responders.iter().find(|(t, _)| *t > ttl) {
+        return PlaceholderKey {
+            prev,
+            next: Anchor::Ip(*ip),
+            ttl,
+        };
+    }
+    let after = prev_ttl.unwrap_or(0);
+    let gap = hops
         .iter()
-        .find(|(t, _)| *t > ttl)
-        .map(|(_, ip)| Anchor::Ip(*ip))
-        .unwrap_or(Anchor::Ip(dst));
-    PlaceholderKey { prev, next, ttl }
+        .filter(|h| h.ttl > after && h.ttl <= ttl && h.addr.is_none())
+        .count() as u8;
+    PlaceholderKey {
+        prev,
+        next: Anchor::Unreached,
+        ttl: gap.max(1),
+    }
 }
 
 #[cfg(test)]
@@ -296,18 +399,40 @@ mod tests {
             ],
             dst,
         );
-        // hops: cpe, star, star, appended dest
+        // hops: cpe, two stars, appended dest. The stars are the unreached
+        // tail, keyed by gap index, not by this destination.
         assert_eq!(plan.hops.len(), 4);
-        for (idx, ttl) in [(1usize, 2u8), (2, 3)] {
+        for (idx, gap) in [(1usize, 1u8), (2, 2)] {
             match &plan.hops[idx].id {
                 HopId::Placeholder(k) => {
-                    assert_eq!(k.next, Anchor::Ip(dst));
+                    assert_eq!(k.next, Anchor::Unreached);
                     assert_eq!(k.prev, Anchor::Ip(ip("192.0.2.1")));
-                    assert_eq!(k.ttl, ttl);
+                    assert_eq!(k.ttl, gap);
                 }
                 other => panic!("expected placeholder at {idx}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn unreached_tails_merge_across_destinations_and_long_timeouts() {
+        let mut long = vec![hop(1, Some("192.0.2.1"), true, Some(1))];
+        for ttl in 2..30 {
+            long.push(hop(ttl, None, false, None));
+        }
+        let a = plan_trace(&long, ip("198.51.100.10"));
+        let b = plan_trace(&long, ip("203.0.113.20"));
+        // last reply + 3 stars + the silent destination
+        assert_eq!(a.hops.len(), 5, "a 28-star tail must collapse");
+        assert_eq!(b.hops.len(), 5);
+        for i in 1..4 {
+            assert_eq!(a.hops[i].id, b.hops[i].id, "star {i} is shared");
+            match &a.hops[i].id {
+                HopId::Placeholder(k) => assert_eq!(k.next, Anchor::Unreached),
+                other => panic!("expected star, got {other:?}"),
+            }
+        }
+        assert_ne!(a.hops[4].id, b.hops[4].id);
     }
 
     #[test]

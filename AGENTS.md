@@ -105,6 +105,7 @@ If you add a field the page reads, add it in `web::tests` as well.
 - Do not require root in tests or in `pathweb demo`.
 - Do not store differential link delay as if it were a measurement.
 - Do not key IP nodes by (target, ip). Sharing is the product.
+- A silent tail after the last reply is `ph|{router}|unreached|{gap}`, not `ph|{router}|{destination}|{ttl}`. Different targets that die behind the same router must share those diamonds. Keep at most `MAX_UNREACHED_TAIL` of them.
 - Do not allocate a new placeholder per trace. The key is the contract.
 - Do not silently catch a raw-socket `EPERM` and keep "probing". The user needs the `setcap` hint.
 - Do not add a `LICENSE` file unless the copyright holder has chosen one. The README records that the choice is still open.

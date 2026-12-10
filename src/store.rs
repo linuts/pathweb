@@ -40,12 +40,23 @@ use crate::stats::{self, Sample};
 
 /// What to do while folding a trace in. Seeding historical demo data turns
 /// events and spike detection off so the event log stays about live changes.
+/// How far along a flow this write is. A live round uses [`Growing`] once per
+/// hop so the dashboard can draw the path before the last TTL returns, then
+/// [`Finalize`] to close the path without recording those samples twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestPhase {
+    Complete,
+    Growing,
+    Finalize,
+}
+
 #[derive(Clone, Debug)]
 pub struct IngestOpts {
     pub record_events: bool,
     pub detect_spikes: bool,
     pub spike_factor: f64,
     pub spike_floor_us: u64,
+    pub phase: IngestPhase,
 }
 
 impl Default for IngestOpts {
@@ -55,6 +66,7 @@ impl Default for IngestOpts {
             detect_spikes: true,
             spike_factor: 2.0,
             spike_floor_us: 20_000,
+            phase: IngestPhase::Complete,
         }
     }
 }
@@ -67,6 +79,23 @@ pub struct IngestOutcome {
     pub path_changed: bool,
     pub resolved_placeholders: Vec<(String, IpAddr)>,
     pub events: Vec<PathEvent>,
+    /// Last hop written, so the live feed can highlight it.
+    pub focus_node_id: Option<i64>,
+    pub focus_edge_id: Option<i64>,
+    pub focus_node_is_new: bool,
+}
+
+/// Fields a caller may change on a target. `None` leaves the column alone.
+/// An empty `protocols` or `ip_versions` string clears the override so the
+/// target inherits the daemon config again.
+#[derive(Clone, Debug, Default)]
+pub struct TargetUpdate {
+    pub interval_secs: Option<i64>,
+    pub protocols: Option<String>,
+    pub ip_versions: Option<String>,
+    pub flows: Option<i64>,
+    pub max_ttl: Option<i64>,
+    pub timeout_ms: Option<i64>,
 }
 
 pub enum LatencySubject {
@@ -109,8 +138,8 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(host) DO UPDATE SET
                 interval_secs = excluded.interval_secs,
-                enabled = excluded.enabled,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                archived = 0",
             params![host, interval_secs, enabled as i64, now],
         )?;
         load_target_by_host(&conn, host)?
@@ -119,10 +148,8 @@ impl SqliteStore {
 
     pub fn list_targets(&self) -> Result<Vec<Target>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, host, interval_secs, enabled, last_probe_at, created_at
-             FROM targets ORDER BY host",
-        )?;
+        let sql = format!("{TARGET_SELECT} ORDER BY t.archived, t.host");
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_target)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -135,17 +162,20 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
-    /// Targets whose interval has elapsed. The scheduler marks them probed
-    /// before tracing so a slow round is not started twice.
+    /// Targets the scheduler should start. A requested scan runs even when
+    /// the target is paused; otherwise pause and an in-flight round hold it.
+    /// New rows (`last_probe_at` null) are due immediately.
     pub fn due_targets(&self, now: i64) -> Result<Vec<Target>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, host, interval_secs, enabled, last_probe_at, created_at
-             FROM targets
-             WHERE enabled = 1
-               AND (last_probe_at IS NULL OR last_probe_at + interval_secs * 1000 <= ?1)
-             ORDER BY COALESCE(last_probe_at, 0)",
-        )?;
+        let sql = format!(
+            "{TARGET_SELECT} \
+             WHERE t.archived = 0 AND t.enabled = 1 AND t.status != 'probing' \
+               AND (t.probe_requested = 1 \
+                    OR (t.paused = 0 AND (t.last_probe_at IS NULL \
+                        OR t.last_probe_at + t.interval_secs * 1000 <= ?1))) \
+             ORDER BY t.probe_requested DESC, COALESCE(t.last_probe_at, 0)"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([now], row_target)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -156,6 +186,151 @@ impl SqliteStore {
             params![now, id],
         )?;
         Ok(())
+    }
+
+    pub fn begin_probe(&self, id: i64, now: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE targets SET status = 'probing', probe_requested = 0, last_error = NULL, \
+             last_probe_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn end_probe(&self, id: i64, error: Option<&str>) -> Result<()> {
+        self.lock().execute(
+            "UPDATE targets SET status = 'idle', last_error = ?1, updated_at = ?2 WHERE id = ?3",
+            params![error, now_ms(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_paused(&self, host: &str, paused: bool) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE targets SET paused = ?1, updated_at = ?2 WHERE host = ?3 AND archived = 0",
+            params![paused as i64, now_ms(), host],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn request_probe(&self, host: &str) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE targets SET probe_requested = 1, updated_at = ?1 \
+             WHERE host = ?2 AND archived = 0",
+            params![now_ms(), host],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn update_target(&self, host: &str, update: &TargetUpdate) -> Result<Option<Target>> {
+        let conn = self.lock();
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM targets WHERE host = ?1 AND archived = 0",
+                [host],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        if let Some(interval) = update.interval_secs {
+            conn.execute(
+                "UPDATE targets SET interval_secs = ?1, updated_at = ?2 WHERE host = ?3",
+                params![interval, now_ms(), host],
+            )?;
+        }
+        if let Some(protocols) = &update.protocols {
+            let value = if protocols.is_empty() {
+                None
+            } else {
+                Some(protocols.as_str())
+            };
+            conn.execute(
+                "UPDATE targets SET protocols = ?1, updated_at = ?2 WHERE host = ?3",
+                params![value, now_ms(), host],
+            )?;
+        }
+        if let Some(versions) = &update.ip_versions {
+            let value = if versions.is_empty() {
+                None
+            } else {
+                Some(versions.as_str())
+            };
+            conn.execute(
+                "UPDATE targets SET ip_versions = ?1, updated_at = ?2 WHERE host = ?3",
+                params![value, now_ms(), host],
+            )?;
+        }
+        if let Some(flows) = update.flows {
+            conn.execute(
+                "UPDATE targets SET flows = ?1, updated_at = ?2 WHERE host = ?3",
+                params![flows, now_ms(), host],
+            )?;
+        }
+        if let Some(max_ttl) = update.max_ttl {
+            conn.execute(
+                "UPDATE targets SET max_ttl = ?1, updated_at = ?2 WHERE host = ?3",
+                params![max_ttl, now_ms(), host],
+            )?;
+        }
+        if let Some(timeout_ms) = update.timeout_ms {
+            conn.execute(
+                "UPDATE targets SET timeout_ms = ?1, updated_at = ?2 WHERE host = ?3",
+                params![timeout_ms, now_ms(), host],
+            )?;
+        }
+        load_target_by_host(&conn, host)
+    }
+
+    /// Stop probing but leave paths in the graph.
+    pub fn archive_target(&self, host: &str) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE targets SET archived = 1, enabled = 0, paused = 1, probe_requested = 0, \
+             status = 'idle', updated_at = ?1 WHERE host = ?2 AND archived = 0",
+            params![now_ms(), host],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remove the target and every path that existed only for it. Shared hops
+    /// that other targets still use stay.
+    pub fn purge_target(&self, host: &str) -> Result<bool> {
+        let mut conn = self.lock();
+        let id: Option<i64> = conn
+            .query_row("SELECT id FROM targets WHERE host = ?1", [host], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM observations WHERE target_id = ?1 OR path_id IN \
+             (SELECT id FROM paths WHERE target_id = ?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM targets WHERE id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM edges WHERE id NOT IN ( \
+                SELECT e.id FROM edges e \
+                JOIN path_hops a ON a.node_id = e.src_id \
+                JOIN path_hops b ON b.path_id = a.path_id AND b.pos = a.pos + 1 AND b.node_id = e.dst_id \
+             )",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE nodes SET merged_into = NULL \
+             WHERE merged_into IS NOT NULL AND merged_into NOT IN (SELECT node_id FROM path_hops)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM nodes WHERE kind != 'local' AND id NOT IN (SELECT node_id FROM path_hops)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn replace_addrs(&self, target_id: i64, addrs: &[IpAddr], now: i64) -> Result<()> {
@@ -245,10 +420,36 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn record_event(&self, event: &PathEvent) -> Result<()> {
+    pub fn record_event(&self, event: &PathEvent) -> Result<i64> {
         let conn = self.lock();
         insert_event(&conn, event)?;
-        Ok(())
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn max_event_id(&self) -> Result<i64> {
+        let id: i64 =
+            self.lock()
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?;
+        Ok(id)
+    }
+
+    pub fn events_after(&self, id: i64) -> Result<Vec<(i64, PathEvent)>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT id, payload FROM events WHERE id > ?1 ORDER BY id ASC LIMIT 200")?;
+        let rows = stmt.query_map([id], |r| {
+            let id: i64 = r.get(0)?;
+            let payload: String = r.get(1)?;
+            Ok((id, payload))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, payload) = row?;
+            if let Ok(event) = serde_json::from_str::<PathEvent>(&payload) {
+                out.push((id, event));
+            }
+        }
+        Ok(out)
     }
 
     pub fn recent_events(&self, limit: i64) -> Result<Vec<StoredEvent>> {
@@ -333,11 +534,22 @@ impl SqliteStore {
     }
 }
 
+const TARGET_SELECT: &str = "\
+SELECT t.id, t.host, t.interval_secs, t.enabled, t.last_probe_at, t.created_at, \
+       t.status, t.last_error, t.paused, t.probe_requested, t.archived, \
+       t.protocols, t.ip_versions, t.flows, t.max_ttl, t.timeout_ms, \
+       (SELECT COUNT(*) FROM paths p WHERE p.target_id = t.id) \
+FROM targets t";
+
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(include_str!("../sql/001_init.sql"))?;
         conn.execute_batch("PRAGMA user_version = 1;")?;
+    }
+    if version < 2 {
+        conn.execute_batch(include_str!("../sql/002_targets.sql"))?;
+        conn.execute_batch("PRAGMA user_version = 2;")?;
     }
     Ok(())
 }
@@ -360,6 +572,9 @@ fn hostname() -> String {
 
 fn row_target(r: &rusqlite::Row<'_>) -> rusqlite::Result<Target> {
     let enabled: i64 = r.get(3)?;
+    let paused: i64 = r.get(8)?;
+    let requested: i64 = r.get(9)?;
+    let archived: i64 = r.get(10)?;
     Ok(Target {
         id: r.get(0)?,
         host: r.get(1)?,
@@ -367,18 +582,23 @@ fn row_target(r: &rusqlite::Row<'_>) -> rusqlite::Result<Target> {
         enabled: enabled != 0,
         last_probe_at_ms: r.get(4)?,
         created_at_ms: r.get(5)?,
+        status: r.get(6)?,
+        last_error: r.get(7)?,
+        paused: paused != 0,
+        probe_requested: requested != 0,
+        archived: archived != 0,
+        protocols: r.get(11)?,
+        ip_versions: r.get(12)?,
+        flows: r.get(13)?,
+        max_ttl: r.get(14)?,
+        timeout_ms: r.get(15)?,
+        path_count: r.get(16)?,
     })
 }
 
 fn load_target_by_host(conn: &Connection, host: &str) -> Result<Option<Target>> {
-    let row = conn
-        .query_row(
-            "SELECT id, host, interval_secs, enabled, last_probe_at, created_at
-             FROM targets WHERE host = ?1",
-            [host],
-            row_target,
-        )
-        .optional()?;
+    let sql = format!("{TARGET_SELECT} WHERE t.host = ?1");
+    let row = conn.query_row(&sql, [host], row_target).optional()?;
     Ok(row)
 }
 
@@ -399,12 +619,16 @@ fn ingest_tx(
 ) -> Result<IngestOutcome> {
     let ts = trace.probed_at_ms;
     let dst = canon(trace.dst);
-    let planned = graph::plan_trace(&trace.hops, dst);
+    let planned = if opts.phase == IngestPhase::Growing {
+        graph::plan_trace_partial(&trace.hops, dst)
+    } else {
+        graph::plan_trace(&trace.hops, dst)
+    };
     let fp = graph::fingerprint(&planned);
     let local_id = ensure_local(tx, local_label, ts)?;
 
     let mut resolved: Vec<(String, IpAddr)> = Vec::new();
-    let mut hop_nodes: Vec<(i64, PlannedHop)> = Vec::with_capacity(planned.hops.len());
+    let mut hop_nodes: Vec<(i64, PlannedHop, bool)> = Vec::with_capacity(planned.hops.len());
 
     for hop in &planned.hops {
         match &hop.id {
@@ -414,28 +638,40 @@ fn ingest_tx(
                 } else {
                     ip.to_string()
                 };
-                let id = upsert_ip(tx, *ip, &label, ts)?;
+                let (id, is_new) = upsert_ip(tx, *ip, &label, ts)?;
                 if let Some(key) = &hop.resolves {
                     if merge_placeholder(tx, &key.encode(), id, ts)? {
                         resolved.push((key.encode(), *ip));
                     }
                 }
-                hop_nodes.push((id, hop.clone()));
+                hop_nodes.push((id, hop.clone(), is_new));
             }
             HopId::Placeholder(key) => {
-                let id = upsert_placeholder(tx, &key.encode(), hop.ttl, ts)?;
-                hop_nodes.push((id, hop.clone()));
+                let (id, is_new) = upsert_placeholder(tx, &key.encode(), hop.ttl, ts)?;
+                hop_nodes.push((id, hop.clone(), is_new));
             }
         }
     }
 
     let mut chain = Vec::with_capacity(hop_nodes.len() + 1);
     chain.push(local_id);
-    chain.extend(hop_nodes.iter().map(|(id, _)| *id));
+    chain.extend(hop_nodes.iter().map(|(id, _, _)| *id));
 
     let mut edge_into: Vec<Option<i64>> = Vec::with_capacity(hop_nodes.len());
     let mut new_edges: Vec<(i64, i64, i64)> = Vec::new();
-    for pair in chain.windows(2) {
+    // A growing round is called once per new hop. Only the newest edge is
+    // counted, or seen_count would climb with every TTL. Finalize already
+    // counted those edges while the round was open.
+    let bump_from = match opts.phase {
+        IngestPhase::Finalize => usize::MAX,
+        IngestPhase::Growing => chain.len().saturating_sub(2),
+        IngestPhase::Complete => 0,
+    };
+    for (i, pair) in chain.windows(2).enumerate() {
+        if i < bump_from {
+            edge_into.push(None);
+            continue;
+        }
         if let Some((eid, is_new)) = upsert_edge(tx, pair[0], pair[1], ts)? {
             if is_new {
                 new_edges.push((eid, pair[0], pair[1]));
@@ -450,39 +686,20 @@ fn ingest_tx(
     // the old fingerprint to the new hop list, so "star became an IP" stays
     // one path (and emits PlaceholderResolved) instead of a false route change.
     let fkey = flow_key(trace.proto, trace.flow_src_port, trace.flow_dst_port);
-    let previous: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT id, fingerprint FROM paths
-             WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
-             ORDER BY last_seen DESC, id DESC LIMIT 1",
-            params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let (path_id, new_path, path_changed) = bind_path(
+        tx, trace, &dst, &fkey, &fp, ts, local_id, &hop_nodes, opts.phase,
+    )?;
 
-    let (path_id, new_path, path_changed) = match previous {
-        Some((pid, old_fp)) if old_fp == fp => {
-            tx.execute(
-                "UPDATE paths SET last_seen = MAX(last_seen, ?2), first_seen = MIN(first_seen, ?2)
-                 WHERE id = ?1",
-                params![pid, ts],
-            )?;
-            (pid, false, false)
-        }
-        Some(_) => {
-            let id = insert_path(tx, trace, &dst, &fkey, &fp, ts)?;
-            insert_hops(tx, id, local_id, &hop_nodes)?;
-            (id, true, true)
-        }
-        None => {
-            let id = insert_path(tx, trace, &dst, &fkey, &fp, ts)?;
-            insert_hops(tx, id, local_id, &hop_nodes)?;
-            (id, true, false)
-        }
+    let record_from = match opts.phase {
+        IngestPhase::Finalize => usize::MAX,
+        IngestPhase::Growing => hop_nodes.len().saturating_sub(1),
+        IngestPhase::Complete => 0,
     };
-
     let mut spikes: Vec<PathEvent> = Vec::new();
-    for (idx, (node_id, hop)) in hop_nodes.iter().enumerate() {
+    for (idx, (node_id, hop, _)) in hop_nodes.iter().enumerate() {
+        if idx < record_from {
+            continue;
+        }
         if opts.detect_spikes {
             if let Some(rtt) = hop.rtt_us {
                 if let Some(avg) = baseline_avg(tx, *node_id, ts)? {
@@ -533,8 +750,13 @@ fn ingest_tx(
         )?;
     }
 
+    let focus = hop_nodes.last().map(|(id, _, is_new)| {
+        let edge = edge_into.last().copied().flatten();
+        (*id, edge, *is_new)
+    });
+
     let mut events = Vec::new();
-    if opts.record_events {
+    if opts.record_events && opts.phase != IngestPhase::Growing {
         if new_path && path_changed {
             events.push(PathEvent::PathChanged {
                 ts_ms: ts,
@@ -544,9 +766,7 @@ fn ingest_tx(
                 flow: fkey.clone(),
                 summary: format!(
                     "{} route changed toward {} ({})",
-                    trace.target_host,
-                    dst,
-                    trace.proto.as_str()
+                    trace.target_host, dst, trace.proto
                 ),
             });
         } else if new_path {
@@ -560,11 +780,34 @@ fn ingest_tx(
                 summary: format!(
                     "new path to {} ({}, {} hops)",
                     trace.target_host,
-                    trace.proto.as_str(),
+                    trace.proto,
                     planned.hops.len()
                 ),
             });
         }
+        for (key, ip) in &resolved {
+            events.push(PathEvent::PlaceholderResolved {
+                ts_ms: ts,
+                placeholder: key.clone(),
+                ip: ip.to_string(),
+                summary: format!("unknown hop {key} answered as {ip}"),
+            });
+        }
+        for (_eid, src, dst_id) in &new_edges {
+            let from = node_label(tx, *src)?;
+            let to = node_label(tx, *dst_id)?;
+            events.push(PathEvent::NewEdge {
+                ts_ms: ts,
+                from: from.clone(),
+                to: to.clone(),
+                summary: format!("new edge {from} → {to}"),
+            });
+        }
+        events.extend(spikes);
+        for event in &events {
+            insert_event(tx, event)?;
+        }
+    } else if opts.record_events {
         for (key, ip) in &resolved {
             events.push(PathEvent::PlaceholderResolved {
                 ts_ms: ts,
@@ -596,7 +839,126 @@ fn ingest_tx(
         path_changed,
         resolved_placeholders: resolved,
         events,
+        focus_node_id: focus.map(|(id, _, _)| id),
+        focus_edge_id: focus.and_then(|(_, edge, _)| edge),
+        focus_node_is_new: focus.map(|(_, _, is_new)| is_new).unwrap_or(false),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_path(
+    tx: &Transaction<'_>,
+    trace: &RawTrace,
+    dst: &IpAddr,
+    fkey: &str,
+    fp: &str,
+    ts: i64,
+    local_id: i64,
+    hop_nodes: &[(i64, PlannedHop, bool)],
+    phase: IngestPhase,
+) -> Result<(i64, bool, bool)> {
+    let hops: Vec<(i64, PlannedHop)> = hop_nodes
+        .iter()
+        .map(|(id, hop, _)| (*id, hop.clone()))
+        .collect();
+    if phase == IngestPhase::Growing {
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM paths
+                 WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
+                   AND in_progress = 1
+                 ORDER BY id DESC LIMIT 1",
+                params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            tx.execute(
+                "UPDATE paths SET fingerprint = ?1, last_seen = ?2, reached = ?3 WHERE id = ?4",
+                params![fp, ts, trace.reached as i64, id],
+            )?;
+            tx.execute("DELETE FROM path_hops WHERE path_id = ?1", [id])?;
+            insert_hops(tx, id, local_id, &hops)?;
+            return Ok((id, false, false));
+        }
+        let id = insert_path(tx, trace, dst, fkey, fp, ts)?;
+        tx.execute("UPDATE paths SET in_progress = 1 WHERE id = ?1", [id])?;
+        insert_hops(tx, id, local_id, &hops)?;
+        return Ok((id, true, false));
+    }
+
+    let inflight: Option<i64> = if phase == IngestPhase::Finalize {
+        tx.query_row(
+            "SELECT id FROM paths
+             WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
+               AND in_progress = 1
+             ORDER BY id DESC LIMIT 1",
+            params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+
+    let previous: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT id, fingerprint FROM paths
+             WHERE target_id = ?1 AND dst_addr = ?2 AND protocol = ?3 AND flow_key = ?4
+               AND in_progress = 0
+             ORDER BY last_seen DESC, id DESC LIMIT 1",
+            params![trace.target_id, dst.to_string(), trace.proto.as_str(), fkey],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some(id) = inflight {
+        if let Some((old, old_fp)) = previous.clone() {
+            if old_fp == fp {
+                tx.execute(
+                    "UPDATE observations SET path_id = ?1 WHERE path_id = ?2",
+                    params![old, id],
+                )?;
+                tx.execute("DELETE FROM path_hops WHERE path_id = ?1", [id])?;
+                tx.execute("DELETE FROM paths WHERE id = ?1", [id])?;
+                tx.execute(
+                    "UPDATE paths SET last_seen = MAX(last_seen, ?2), reached = ?3 WHERE id = ?1",
+                    params![old, ts, trace.reached as i64],
+                )?;
+                return Ok((old, false, false));
+            }
+        }
+        tx.execute(
+            "UPDATE paths SET fingerprint = ?1, last_seen = ?2, reached = ?3, in_progress = 0 WHERE id = ?4",
+            params![fp, ts, trace.reached as i64, id],
+        )?;
+        tx.execute("DELETE FROM path_hops WHERE path_id = ?1", [id])?;
+        insert_hops(tx, id, local_id, &hops)?;
+        let changed = previous.is_some();
+        return Ok((id, true, changed));
+    }
+
+    let (path_id, new_path, path_changed) = match previous {
+        Some((pid, old_fp)) if old_fp == fp => {
+            tx.execute(
+                "UPDATE paths SET last_seen = MAX(last_seen, ?2), first_seen = MIN(first_seen, ?2)
+                 WHERE id = ?1",
+                params![pid, ts],
+            )?;
+            (pid, false, false)
+        }
+        Some(_) => {
+            let id = insert_path(tx, trace, dst, fkey, fp, ts)?;
+            insert_hops(tx, id, local_id, &hops)?;
+            (id, true, true)
+        }
+        None => {
+            let id = insert_path(tx, trace, dst, fkey, fp, ts)?;
+            insert_hops(tx, id, local_id, &hops)?;
+            (id, true, false)
+        }
+    };
+    Ok((path_id, new_path, path_changed))
 }
 
 fn ensure_local(tx: &Transaction<'_>, label: &str, ts: i64) -> Result<i64> {
@@ -623,7 +985,7 @@ fn ensure_local(tx: &Transaction<'_>, label: &str, ts: i64) -> Result<i64> {
     }
 }
 
-fn upsert_ip(tx: &Transaction<'_>, ip: IpAddr, label: &str, ts: i64) -> Result<i64> {
+fn upsert_ip(tx: &Transaction<'_>, ip: IpAddr, label: &str, ts: i64) -> Result<(i64, bool)> {
     let ip_s = ip.to_string();
     let existing: Option<i64> = tx
         .query_row("SELECT id FROM nodes WHERE ip = ?1", [&ip_s], |r| r.get(0))
@@ -637,18 +999,18 @@ fn upsert_ip(tx: &Transaction<'_>, ip: IpAddr, label: &str, ts: i64) -> Result<i
              WHERE id = ?1",
             params![id, ts, label],
         )?;
-        Ok(id)
+        Ok((id, false))
     } else {
         tx.execute(
             "INSERT INTO nodes (kind, ip, ip_version, label, first_seen, last_seen)
              VALUES ('ip', ?1, ?2, ?3, ?4, ?4)",
             params![ip_s, ip_version(ip) as i64, label, ts],
         )?;
-        Ok(tx.last_insert_rowid())
+        Ok((tx.last_insert_rowid(), true))
     }
 }
 
-fn upsert_placeholder(tx: &Transaction<'_>, key: &str, ttl: u8, ts: i64) -> Result<i64> {
+fn upsert_placeholder(tx: &Transaction<'_>, key: &str, ttl: u8, ts: i64) -> Result<(i64, bool)> {
     let existing: Option<(i64, Option<i64>)> = tx
         .query_row(
             "SELECT id, merged_into FROM nodes WHERE placeholder_key = ?1",
@@ -658,14 +1020,14 @@ fn upsert_placeholder(tx: &Transaction<'_>, key: &str, ttl: u8, ts: i64) -> Resu
         .optional()?;
     if let Some((id, merged)) = existing {
         if let Some(into_id) = merged {
-            return Ok(into_id);
+            return Ok((into_id, false));
         }
         tx.execute(
             "UPDATE nodes SET last_seen = MAX(last_seen, ?2), first_seen = MIN(first_seen, ?2)
              WHERE id = ?1",
             params![id, ts],
         )?;
-        return Ok(id);
+        return Ok((id, false));
     }
     let label = format!("* @ ttl {ttl}");
     tx.execute(
@@ -673,7 +1035,7 @@ fn upsert_placeholder(tx: &Transaction<'_>, key: &str, ttl: u8, ts: i64) -> Resu
          VALUES ('placeholder', ?1, ?2, ?3, ?3)",
         params![key, label, ts],
     )?;
-    Ok(tx.last_insert_rowid())
+    Ok((tx.last_insert_rowid(), true))
 }
 
 fn upsert_edge(tx: &Transaction<'_>, src: i64, dst: i64, ts: i64) -> Result<Option<(i64, bool)>> {
@@ -1650,6 +2012,54 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.ip.as_deref() == Some("192.0.2.1")));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn silent_tails_to_different_destinations_share_placeholders() {
+        let (store, path) = temp_store();
+        let g = store.upsert_target("google.com", 60, true).unwrap();
+        let o = store.upsert_target("example.org", 60, true).unwrap();
+        let mut tail = vec![hop(1, Some("192.0.2.1"), Some(2))];
+        for ttl in 2..25 {
+            tail.push(hop(ttl, None, None));
+        }
+        store
+            .ingest(
+                &trace(g.id, "google.com", "192.0.2.55", tail.clone(), 5_000),
+                &quiet(),
+            )
+            .unwrap();
+        store
+            .ingest(
+                &trace(o.id, "example.org", "198.51.100.80", tail, 5_000),
+                &quiet(),
+            )
+            .unwrap();
+        let graph = store.graph(&window()).unwrap();
+        let stars = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "placeholder")
+            .count();
+        assert!(
+            stars <= 3,
+            "a long silent tail must not fork per destination, got {stars} placeholders"
+        );
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.ip.as_deref() == Some("192.0.2.55")));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.ip.as_deref() == Some("198.51.100.80")));
+        let shared = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == "placeholder")
+            .unwrap();
+        assert_eq!(shared.targets.len(), 2);
         cleanup(&path);
     }
 }

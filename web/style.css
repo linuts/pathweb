@@ -19,7 +19,10 @@ html, body {
 
 body {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  /* Banner lives in the header so a hidden row cannot steal the flexible track. */
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  overflow: hidden;
   background:
     radial-gradient(1200px 400px at 10% -10%, rgba(226, 162, 58, 0.08), transparent 50%),
     var(--bg);
@@ -109,16 +112,20 @@ button:hover { filter: brightness(1.05); }
   border-bottom: 1px solid #4a3b22;
   font-size: 13px;
 }
+#banner[hidden] { display: none !important; }
 
 main {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
   min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 #stage {
   position: relative;
   min-height: 0;
+  height: 100%;
   background-image:
     linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
     linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
@@ -217,13 +224,24 @@ dd { margin: 0; overflow-wrap: break-word; }
 
 footer {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 16px;
-  align-items: center;
-  padding: 8px 16px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 16px 10px;
   border-top: 1px solid var(--line);
   background: #0d1218;
+  max-height: 34vh;
 }
+
+#feed {
+  overflow: auto;
+  max-height: 22vh;
+  min-height: 72px;
+  font: 12px/1.45 ui-monospace, "DejaVu Sans Mono", monospace;
+  color: var(--muted);
+}
+
+#feed .row { white-space: normal; padding: 1px 0; }
+#feed .row strong { color: var(--ink); font-weight: 600; }
 
 #legend {
   display: flex;
@@ -264,13 +282,7 @@ footer {
   border-radius: 0;
 }
 
-#events {
-  color: var(--muted);
-  font-size: 12px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
+#events { display: none; }
 
 #tip {
   position: fixed;
