@@ -1,0 +1,9 @@
+# Offline enrichment table for pathweb.
+# prefix, asn, as_name, country, city, latitude, longitude
+# Tab-separated. Lines starting with # are comments.
+# Longest prefix wins. This example only covers documentation ranges so it
+# is safe to commit; point asn_tsv at your own table for real networks.
+192.0.2.0/24	64501	EXAMPLE-DOCS	US	Test Net	0	0
+198.51.100.0/24	64510	EXAMPLE-ISP	US	Test Net	0	0
+203.0.113.0/24	64510	EXAMPLE-ISP	US	Test Net	0	0
+2001:db8::/32	64510	EXAMPLE-ISP	US	Test Net	0	0

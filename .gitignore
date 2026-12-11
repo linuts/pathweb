@@ -1,0 +1,6 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+pathweb.toml
+.DS_Store
